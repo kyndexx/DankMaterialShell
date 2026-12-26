@@ -435,3 +435,489 @@ test("Y900 scale labels match logical sizes across all panel orientations", () =
     }
     assert.equal(model.formatScaleOption(y900, null, 2.5), "2.5x · 1536x1024");
 });
+
+function panelHead(scanout = 120000) {
+    const modes = y900.modes.map(({ width, height, refresh_rate }, id) => ({ width, height, refresh: refresh_rate, id }));
+    return { name: y900.name, modes, currentMode: modes.find(m => m.refresh === scanout), scale: 2.5, adaptiveSyncSupported: false };
+}
+
+function dfps(head, policy, extra = {}) {
+    return model.y900DfpsState("lenovo-tb522fu", "niri", head, {
+        ...y900, physical_size: [275, 183], y900_dfps: policy, ...extra
+    });
+}
+
+function serviceFunctions(service, names, bindings) {
+    const source = readFileSync(new URL("../Services/" + service + ".qml", import.meta.url), "utf8");
+    const functions = names.map(name => source.match(new RegExp("^    function " + name + "\\([^]*?^    \\}", "m"))[0]);
+    const env = vm.createContext({ OutputModel: model, ...bindings });
+    vm.runInContext(functions.join("\n"), env);
+    return env;
+}
+
+test("DFPS requires explicit capability and a matching enabled panel with both rates and a known manual mode", () => {
+    const head = panelHead();
+    const policy = { enabled: false, manual_millihz: 90000 };
+    for (const bad of [undefined, null, {}, { ...policy, enabled: 1 }, { ...policy, fault: 1 }, { ...policy, pending: "yes" },
+        { ...policy, manual_millihz: "90000" }, { ...policy, manual_millihz: 90001 }])
+        assert.equal(dfps(head, bad), null);
+    assert.equal(dfps(head, policy, { name: "DP-1" }), null);
+    assert.equal(dfps(head, policy, { physical_size: [183, 275] }), null);
+    assert.equal(dfps({ ...head, enabled: false }, policy), null);
+    for (const missing of [60, 90, 120])
+        assert.equal(dfps({ ...head, modes: head.modes.filter(m => m.refresh !== missing * 1000) }, policy), null);
+    assert.deepEqual(dfps(head, policy), { enabled: false, manualIndex: 2, fault: false });
+});
+
+test("startup holds only an unresolved Y900 snapshot regardless of WLR or IPC arrival order", () => {
+    const board = "lenovo-tb522fu";
+    const head = panelHead(60000);
+    const report = { ...y900, y900_dfps: { enabled: true, manual_millihz: 144000 } };
+    const waiting = (marker, wlr, ipc) => model.y900AwaitingSnapshot(marker, "niri", wlr, ipc);
+    assert.equal(waiting(null, head, null), true);
+    assert.equal(waiting(board, head, null), true);
+    assert.equal(waiting(null, head, report), true);
+    assert.equal(waiting(board, null, report), true);
+    assert.equal(waiting(board, head, report), false);
+    assert.equal(waiting(board, head, y900), false);
+    assert.equal(waiting(null, head, y900), false);
+    assert.equal(waiting("", head, null), false);
+    assert.equal(waiting(board, { ...head, name: "DP-1" }, null), false);
+    assert.equal(waiting(board, { ...head, enabled: false }, null), false);
+});
+
+test("a late IPC snapshot repairs rollback once and a same-rate profile must match the DFPS switch", () => {
+    const head = panelHead(60000);
+    const raw = model.outputsFromWlr([head], {});
+    const original = clone(raw["DSI-1"]);
+    original.modes.reverse();
+    const live = model.outputsFromWlr([head], {}, dfps(head, { enabled: true, manual_millihz: 144000 }));
+    model.y900ResolveOriginal(original, live["DSI-1"]);
+    model.y900ResolveOriginal(original, { ...live["DSI-1"], current_mode: 3, vrr_enabled: false });
+    assert.equal(model.niriCurrentMode(original).refresh_rate, 144000);
+    assert.equal(original.vrr_enabled, true);
+    const cfg = model.outputNeutralConfig(y900.name, live[y900.name], {}, {}, "name", "niri");
+    const matches = outputs => model.configEntryMatchesLiveLayout({ outputs: { [y900.name]: cfg } }, outputs, "name", "niri");
+    assert.equal(matches(live), true);
+    cfg.vrr = false;
+    assert.equal(matches(live), false);
+    cfg.mode = "3840x2560@60.000";
+    cfg.vrr = true;
+    assert.equal(matches(raw), true);
+});
+
+test("stale Y900 write callbacks stay invalid after unplug and replug, other outputs keep legacy behavior", () => {
+    let revision = 0;
+    const current = context.y900WriteGuard(true, () => revision);
+    const ordinary = context.y900WriteGuard(false, () => revision);
+    assert.equal(current(), true);
+    revision++;
+    assert.equal(current(), false);
+    revision++;
+    assert.equal(current(), false);
+    assert.equal(ordinary(), true);
+    assert.equal(context.y900WriteGuard(true, () => revision)(), true);
+    const both = JSON.stringify({ "DSI-1": y900, "DP-1": {} });
+    assert.equal(model.y900Snapshot(both, "DSI-1"), null);
+    assert.deepEqual(model.y900Snapshot(both, model.outputSetFingerprint(["DP-1", "DSI-1"])), y900);
+    assert.equal(model.y900Snapshot("not JSON", "DSI-1"), null);
+});
+
+test("a pending panel write expires on edits, Discard, name format changes or unplug", () => {
+    const state = { pendingChanges: { "DSI-1": { vrr: true } }, pendingNiriChanges: {} };
+    const settings = { displayNameMode: "model" };
+    let connected = true;
+    for (const mutate of [
+        () => { state.pendingChanges = { "DSI-1": { mode: "3840x2560@30.000" } }; },
+        () => { state.pendingNiriChanges = { "DSI-1": { vrrOnDemand: true } }; },
+        () => { state.pendingChanges = {}; state.pendingNiriChanges = {}; },
+        () => { settings.displayNameMode = "system"; },
+        () => { connected = false; }
+    ]) {
+        const valid = context.y900EditGuard(() => connected, state, settings);
+        assert.equal(valid(), true);
+        mutate();
+        assert.equal(valid(), false);
+    }
+});
+
+test("reload needs both acknowledgements and cannot finish twice after timeout or unplug", () => {
+    for (const sequence of ["signal ok", "ok signal", "signal error", "ok timeout", "signal timeout", "ok unplug signal"]) {
+        let connected = true, stops = 0;
+        const results = [];
+        const events = { unplug: () => { connected = false; } };
+        context.y900Reload({
+            current: () => connected,
+            watch: (signal, timeout) => Object.assign(events, { signal, timeout }),
+            reload: done => Object.assign(events, { ok: () => done(true), error: () => done(false) }),
+            stop: () => stops++,
+            done: ok => results.push(ok)
+        });
+        for (const event of sequence.split(" ")) {
+            assert.equal(results.length, 0);
+            events[event]();
+        }
+        assert.deepEqual(results, [sequence === "ok signal" || sequence === "signal ok"]);
+        events.signal();
+        events.timeout();
+        events.ok();
+        assert.equal(results.length, 1);
+        assert.equal(stops, 1);
+    }
+});
+
+function runPanelRequest(request, reports, { preview = true, invalidate = false, commandOk = true } = {}) {
+    const results = [];
+    let commands = 0, reads = 0, expired, valid = true;
+    context.verifyY900(request, {
+        current: () => valid,
+        timeout: fn => { expired = fn; },
+        apply: preview ? done => { commands++; done(commandOk); } : null,
+        read: done => {
+            const report = reports[Math.min(reads++, reports.length - 1)];
+            if (invalidate)
+                valid = false;
+            if (report === "timeout")
+                expired();
+            done(report);
+        },
+        defer: fn => fn(),
+        done: ok => results.push(ok)
+    });
+    expired?.();
+    return { results, commands, reads };
+}
+
+test("only a healthy accepted rate and switch allow persistence, with fresh readback at confirmation", () => {
+    const desired = { ...y900, current_mode: 2, vrr_enabled: true };
+    const request = model.y900Request(desired, {});
+    const policy = { enabled: true, manual_millihz: 90000, fault: false };
+    const report = { ...y900, current_mode: 3, y900_dfps: policy };
+    assert.deepEqual(request, { enabled: true, manual: 90000 });
+    const stale = { ...report, y900_dfps: { ...policy, manual_millihz: 144000 } };
+    assert.deepEqual(runPanelRequest(request, [stale, report]), { results: [true], commands: 1, reads: 2 });
+    assert.deepEqual(runPanelRequest(request, [report], { preview: false }), { results: [true], commands: 0, reads: 1 });
+    const fault = { ...report, y900_dfps: { ...policy, fault: true } };
+    assert.deepEqual(runPanelRequest(request, [fault], { preview: false }), { results: [false], commands: 0, reads: 1 });
+    assert.deepEqual(runPanelRequest(request, [report], { invalidate: true }).results, [false]);
+    assert.deepEqual(runPanelRequest(request, [report], { commandOk: false }), { results: [false], commands: 1, reads: 0 });
+    assert.deepEqual(runPanelRequest(request, [stale]), { results: [false], commands: 1, reads: 6 });
+    assert.deepEqual(runPanelRequest(request, [{ ...report, current_mode: 2 }]), { results: [false], commands: 1, reads: 6 });
+    for (const bad of [null, y900, { ...report, name: "DP-1" }, fault, "timeout"])
+        assert.deepEqual(runPanelRequest(request, [bad]), { results: [false], commands: 1, reads: 1 });
+});
+
+test("Off waits for the fixed scanout and never reissues a modeset while waiting", () => {
+    const desired = { ...y900, current_mode: 4, vrr_enabled: false };
+    const request = model.y900Request(desired, {});
+    const report = { ...desired, y900_dfps: { enabled: false, manual_millihz: 30000, fault: false } };
+    const switching = { ...report, current_mode: 0 };
+    assert.deepEqual(runPanelRequest(request, [switching, switching, report]), { results: [true], commands: 1, reads: 3 });
+    assert.deepEqual(runPanelRequest(request, [switching]), { results: [false], commands: 1, reads: 6 });
+    assert.deepEqual(runPanelRequest(request, ["timeout", report]), { results: [false], commands: 1, reads: 1 });
+    const invalid = model.y900Request({ ...desired, configured_mode: "3840x2560@90.000" }, {});
+    assert.deepEqual(runPanelRequest(invalid, [report]), { results: [false], commands: 0, reads: 0 });
+    assert.equal(model.y900Request(desired, { disabled: true }), null);
+});
+
+test("an accepted preflight alone cannot authorize a profile write", () => {
+    const policy = { enabled: true, manual_millihz: 90000, fault: false };
+    const request = { enabled: true, manual: 90000 };
+    const confirmed = { ...y900, current_mode: 0, y900_dfps: policy };
+    const staged = { ...confirmed, y900_dfps: { ...policy, pending: true } };
+    const failed = { ...confirmed, y900_dfps: { ...policy, fault: true } };
+    assert.deepEqual(runPanelRequest(request, [staged]), { results: [false], commands: 1, reads: 6 });
+    assert.deepEqual(runPanelRequest(request, [staged, failed]), { results: [false], commands: 1, reads: 2 });
+    assert.deepEqual(runPanelRequest(request, [staged, confirmed]), { results: [true], commands: 1, reads: 2 });
+    assert.deepEqual(runPanelRequest(request, [staged], { preview: false }).results, [false]);
+});
+
+test("niri enters DFPS before changing the fallback and changes the mode before Off", () => {
+    const commands = [];
+    const niri = serviceFunctions("NiriService", ["applyOutputConfig"], {
+        CompositorService: { isNiri: true }, log: { info() {} }, fetchOutputs() {},
+        Proc: { runCommand(name, args, done) { commands.push(args[2]); done("", 0); } }
+    });
+    function run(enabled, vrr, disconnect = false) {
+        commands.length = 0;
+        const result = [];
+        const config = { mode: "3840x2560@120.000", vrr };
+        context.applyY900Commands(config, enabled, () => !disconnect || !commands.length,
+            (cmd, done) => niri.applyOutputConfig("DSI-1", cmd, done), ok => result.push(ok));
+        assert.deepEqual(result, [!disconnect]);
+        assert.deepEqual(config, { mode: "3840x2560@120.000", vrr });
+    }
+    run(false, true);
+    assert.equal(commands.length, 2);
+    assert.match(commands[0], /vrr on/);
+    assert.match(commands[1], /mode 3840x2560@120\.000/);
+    assert.doesNotMatch(commands[1], /vrr/);
+    run(true, false);
+    assert.equal(commands.length, 1);
+    assert.match(commands[0], /mode 3840x2560@120\.000 .* vrr off/);
+    run(false, true, true);
+    assert.equal(commands.length, 1);
+    assert.doesNotMatch(commands[0], / mode /);
+});
+
+test("automatic scanout leaves profile identity, snapshots and the real niri KDL writer on the manual rate", () => {
+    const niri = serviceFunctions("NiriService", ["buildOutputsConfig", "getOutputIdentifier", "outputSettingsFor", "niriHdrMode"], {
+        SettingsData: { displayNameMode: "name" }, generateHotCornersBlock: () => "", generateLayoutBlock: () => ""
+    });
+    const external = { ...panelHead(), name: "DP-1", adaptiveSyncSupported: true, adaptiveSync: 1 };
+    for (const manual of [30000, 60000, 90000, 120000, 144000]) {
+        let snapshot;
+        for (const rate of [120000, 60000, 120000]) {
+            const head = panelHead(rate);
+            const policy = dfps(head, { enabled: true, manual_millihz: manual, fault: rate === 60000 });
+            assert.equal(policy.fault, rate === 60000);
+            const outputs = model.outputsFromWlr([head, external], {}, policy);
+            assert.deepEqual(outputs["DP-1"], model.outputsFromWlr([external], {})["DP-1"]);
+            const panel = outputs[y900.name];
+            assert.equal(panel.vrr_supported, false);
+            assert.equal(head.currentMode.refresh, rate);
+            if (snapshot)
+                assert.deepEqual(outputs, snapshot);
+            snapshot = clone(outputs);
+            const profile = model.outputNeutralConfig(y900.name, panel, {}, {}, "name", "niri");
+            assert.equal(profile.mode, "3840x2560@" + (manual / 1000).toFixed(3));
+            assert.equal(profile.vrr, true);
+            const restored = model.outputsDataFromConfigEntry({ outputs: { [y900.name]: profile } }, outputs, "name", "niri");
+            for (const state of [{ [y900.name]: panel }, restored]) {
+                const kdl = niri.buildOutputsConfig(state, {});
+                assert.ok(kdl.includes('mode "' + profile.mode + '"'));
+                assert.match(kdl, /variable-refresh-rate\n/);
+                state[y900.name].vrr_enabled = false;
+                const fixed = niri.buildOutputsConfig(state, {});
+                assert.ok(fixed.includes('mode "' + profile.mode + '"'));
+                assert.doesNotMatch(fixed, /variable-refresh-rate/);
+            }
+        }
+    }
+});
+
+test("pending manual mode replaces the projected rate without changing the rollback snapshot", () => {
+    const head = panelHead(60000);
+    const outputs = model.outputsFromWlr([head], {}, dfps(head, { enabled: true, manual_millihz: 144000 }));
+    const pending = clone(outputs[y900.name]);
+    pending.configured_mode = "3840x2560@144.000";
+    model.applyPendingMode(pending, "3840x2560@30.000");
+    assert.equal(pending.configured_mode, "3840x2560@30.000");
+    assert.equal(model.niriCurrentMode(pending).refresh_rate, 30000);
+    assert.equal(model.niriCurrentMode(outputs[y900.name]).refresh_rate, 144000);
+});
+
+test("niri refresh without a WLR event retains a hardware fault after Off and accepts a new fixed mode", () => {
+    const head = panelHead(60000);
+    const policy = { enabled: true, fault: true, manual_millihz: 144000 };
+    const applied = [];
+    const niri = serviceFunctions("NiriService", ["fetchOutputs", "applyOutputConfig"], {
+        CompositorService: { isNiri: true }, windows: [], updateDisplayScales() {}, log: { info() {} },
+        Proc: {
+            runCommand(name, args, done) {
+                if (name === "niri-fetch-outputs") {
+                    assert.deepEqual(plain(args), ["niri", "msg", "-j", "outputs"]);
+                    const report = { ...y900, current_mode: 3, physical_size: [275, 183], y900_dfps: policy };
+                    done(JSON.stringify({ "DSI-1": report }), 0);
+                    return;
+                }
+                applied.push(args[2]);
+                done("", 0);
+            }
+        }
+    });
+    function state() {
+        const report = niri.outputs["DSI-1"];
+        const value = dfps(head, report.y900_dfps, report);
+        const panel = model.outputsFromWlr([head], {}, value)["DSI-1"];
+        return [panel.vrr_enabled, value.fault, model.niriCurrentMode(panel).refresh_rate];
+    }
+    niri.fetchOutputs();
+    assert.deepEqual(state(), [true, true, 144000]);
+    policy.enabled = false;
+    niri.applyOutputConfig("DSI-1", { vrr: false });
+    assert.deepEqual(state(), [false, true, 144000]);
+    policy.manual_millihz = 90000;
+    niri.applyOutputConfig("DSI-1", { mode: "3840x2560@90.000", vrr: false });
+    assert.match(applied[1], /mode 3840x2560@90\.000 .* vrr off/);
+    assert.deepEqual(state(), [false, true, 90000]);
+    policy.fault = false;
+    niri.fetchOutputs();
+    assert.deepEqual(state(), [false, false, 90000]);
+});
+
+test("visible Y900 cards share one bus watch and drop late replies, stale signals and closed-socket IDs", () => {
+    const replies = [];
+    const removed = [];
+    const iface = "org.gnome.Mutter.DisplayConfig";
+    const bus = {
+        isConnected: true,
+        dbusSubscribe(...args) {
+            const reply = args.pop();
+            assert.deepEqual(args, ["session", iface, "/org/gnome/Mutter/DisplayConfig", iface, "MonitorsChanged"]);
+            replies.push(subscriptionId => reply({ result: { subscriptionId } }));
+        },
+        dbusUnsubscribe(id) { removed.push(id); }
+    };
+    let refreshes = 0;
+    const watch = context.y900MonitorWatch(bus, () => refreshes++);
+    watch.update(true);
+    watch.update(true);
+    assert.equal(replies.length, 1);
+    watch.update(false);
+    watch.update(true);
+    replies[1]("new");
+    replies[0]("late");
+    assert.deepEqual(removed, ["late"]);
+    watch.onSignal("late");
+    watch.onSignal("foreign");
+    assert.equal(refreshes, 1);
+    watch.onSignal("new");
+    assert.equal(refreshes, 2);
+    bus.isConnected = false;
+    watch.update(true);
+    bus.isConnected = true;
+    watch.update(true);
+    replies[2]("reconnected");
+    watch.onSignal("new");
+    assert.equal(refreshes, 3);
+    watch.update(false);
+    watch.onSignal("reconnected");
+    assert.equal(refreshes, 3);
+    assert.deepEqual(removed, ["late", "reconnected"]);
+});
+
+// Combine the model's acceptance rules with the service's own command
+// and KDL builders. No command is executed.
+function displayTransaction(enable) {
+    const jobs = [];
+    const saved = [];
+    const results = [];
+    const proc = { runCommand(name, argv, done) { jobs.push({ name, argv, done }); } };
+    const settings = { displayNameMode: "name" };
+    const policy = { enabled: enable, manual_millihz: 90000, fault: false, pending: false };
+    const target = model.outputsFromWlr([panelHead()], {}, dfps(panelHead(), policy));
+    const niri = serviceFunctions("NiriService", [
+        "applyOutputConfig", "generateOutputsConfig", "buildOutputsConfig", "getOutputIdentifier",
+        "outputSettingsFor", "niriHdrMode", "generateHotCornersBlock", "generateLayoutBlock"
+    ], {
+        SettingsData: settings, CompositorService: { isNiri: true }, Proc: proc,
+        StandardPaths: { writableLocation: () => "mock" }, Paths: { strip: x => x },
+        outputs: { "DSI-1": y900 }, fetchOutputs() {}, log: { info() {}, warn() {} },
+        replaceFileCommand(path, content) { saved.push(content); return "mock-write"; }
+    });
+    const events = { revision: 0, writing: false };
+    const current = context.y900WriteGuard(true, () => events.revision);
+    const preferences = { "DSI-1": { vrrOnDemand: false } };
+    const tx = { data: target, settings: preferences, current, content: niri.buildOutputsConfig(target, preferences) };
+    const request = model.y900Request(target["DSI-1"], preferences["DSI-1"]);
+    const verify = (done, apply) => context.verifyY900(request, {
+        current, apply, done, timeout() {}, defer(read) { events.retry = read; },
+        read(receive) { events.read = receive; }
+    });
+    const end = ok => results.push({ ok, written: !!tx.written });
+    const save = ok => ok ? context.y900Persist(tx, niri, {
+        writing(active) { events.writing = active; },
+        watch(loaded, expire) { Object.assign(events, { loaded, expire }); },
+        reload(done) { events.reload = done; },
+        stop() { events.loaded = events.expire = null; },
+        verify, done: end
+    }) : end(false);
+    const config = { mode: model.formatMode(target["DSI-1"].modes[target["DSI-1"].current_mode]), vrr: enable };
+    verify(save, done => context.applyY900Commands(config, !enable, current,
+        (command, reply) => niri.applyOutputConfig("DSI-1", command, reply), done));
+    const take = expected => {
+        const job = jobs.shift();
+        assert.equal(job?.name, expected);
+        return job;
+    };
+    if (enable) {
+        const on = take("niri-output-config-DSI-1");
+        assert.match(on.argv[2], /vrr on/);
+        assert.doesNotMatch(on.argv[2], / mode /);
+        on.done("", 0);
+    }
+    const mode = take("niri-output-config-DSI-1");
+    assert.match(mode.argv[2], /mode 3840x2560@90\.000/);
+    assert.equal(mode.argv[2].includes("vrr off"), !enable);
+    mode.done("", 0);
+    function report(fields = {}, scan = enable ? 3 : 2) {
+        const live = { ...y900, current_mode: scan, y900_dfps: { ...policy, ...fields } };
+        const receive = events.read;
+        events.read = null;
+        receive(model.y900Snapshot(JSON.stringify({ "DSI-1": live }), "DSI-1"));
+    }
+    return { events, jobs, saved, results, tx, take, report };
+}
+
+test("Y900 preview, KDL write, reload and readback preserve manual 90 across both live rates", () => {
+    for (const enable of [true, false]) {
+        const { events, jobs, saved, results, take, report } = displayTransaction(enable);
+        report({ pending: true });
+        assert.equal(saved.length, 0);
+        events.retry();
+        report();
+        assert.equal(saved.length, 1);
+        assert.ok(events.writing);
+        assert.match(saved[0], /3840x2560@90\.000/);
+        assert.equal(saved[0].includes("variable-refresh-rate"), enable);
+        take("niri-write-outputs").done("", 0);
+        if (enable) events.loaded();
+        events.reload(true);
+        if (!enable) events.loaded();
+        assert.deepEqual(results, []);
+        report({}, enable ? 0 : 2);
+        assert.deepEqual(results, [{ ok: true, written: true }]);
+        assert.ok(!events.writing && !events.loaded && !jobs.length);
+    }
+});
+
+test("Y900 aborts stale writes and distinguishes failed readback after the file changed", () => {
+    for (const fault of ["driver", "hotplug", "edited", "write", "late", "reload-timeout", "unplugged"]) {
+        const { events, jobs, saved, results, tx, take, report } = displayTransaction(true);
+        if (fault === "hotplug") events.revision++;
+        if (fault === "edited") tx.data["DSI-1"].logical.scale = 2;
+        report({ fault: fault === "driver" });
+        const written = ["late", "reload-timeout", "unplugged"].includes(fault);
+        if (written || fault === "write") {
+            if (fault === "unplugged") events.revision++;
+            take("niri-write-outputs").done("", fault === "write" ? 1 : 0);
+            if (fault === "late") {
+                events.reload(true);
+                events.loaded();
+                report({ fault: true });
+            } else if (fault === "reload-timeout") {
+                events.reload(true);
+                events.expire();
+            }
+            assert.equal(saved.length, 1);
+        } else {
+            assert.equal(saved.length, 0);
+        }
+        assert.deepEqual(results, [{ ok: false, written }]);
+        assert.ok(!events.writing && !events.loaded && !jobs.length);
+    }
+});
+
+test("battery and AC reconciliation skip DFPS and its fixed fallback without skipping external monitors", () => {
+    const applied = [];
+    const stored = [];
+    const service = serviceFunctions("RefreshRateService", ["applyBatteryTargets", "applyConfiguredTargets"], {
+        CompositorService: { isNiri: true }, root: { _lastAppliedTargets: {} },
+        NiriService: { outputs: { "DSI-1": y900, "DP-1": { ...y900, name: "DP-1" } },
+            applyOutputConfig: name => applied.push(name) },
+        computeTargetMode: () => ({ mode: y900.modes[2], value: "3840x2560@90.000" }),
+        batteryRefreshRateTarget: 60000, batteryRefreshRateTolerance: 1000,
+        storePreviousRefreshMode: name => stored.push(name), cascadeGuard: { restart() {} }, log: { info() {} }
+    });
+    for (const enabled of [true, false, "waiting", null]) {
+        applied.length = stored.length = 0;
+        service.y900AwaitingSnapshot = enabled === "waiting";
+        service.y900Dfps = enabled === null ? null : dfps(panelHead(), { enabled, manual_millihz: 144000 });
+        service.applyBatteryTargets("power-change");
+        service.applyConfiguredTargets("AC", "power-change");
+        const expected = enabled === null ? ["DSI-1", "DP-1"] : ["DP-1"];
+        assert.deepEqual(stored, expected);
+        assert.deepEqual(applied, expected.concat(expected));
+    }
+});

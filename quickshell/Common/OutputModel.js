@@ -665,7 +665,7 @@ function mangoMonitorRuleLines(outputsData, existingText) {
     return lines;
 }
 
-function outputsFromWlr(wlrOutputs, liveMonitors) {
+function outputsFromWlr(wlrOutputs, liveMonitors, y900Dfps) {
     const map = {};
     for (const output of wlrOutputs) {
         const normalizedModes = (output.modes || []).map(m => ({
@@ -694,6 +694,12 @@ function outputsFromWlr(wlrOutputs, liveMonitors) {
                 "transform": transformName(output.transform)
             }
         };
+        // WLR tracks scanout. The settings model feeds profiles, rollback and outputs.kdl.
+        if (y900Dfps && output.name === "DSI-1") {
+            map[output.name].y900Dfps = true;
+            map[output.name].current_mode = y900Dfps.manualIndex;
+            map[output.name].vrr_enabled = y900Dfps.enabled;
+        }
         const live = liveMonitors[output.name];
         if (!live)
             continue;
@@ -885,6 +891,8 @@ function configEntryMatchesLiveLayout(configEntry, outputs, displayNameMode, com
         const mode = (live.modes && live.current_mode >= 0) ? live.modes[live.current_mode] : null;
         const modeStr = mode ? mode.width + "x" + mode.height + "@" + (mode.refresh_rate / 1000).toFixed(3) : null;
         if (cfg.mode && modeStr !== cfg.mode)
+            return false;
+        if (live.y900Dfps && typeof cfg.vrr === "boolean" && !cfg.niri?.vrrOnDemand && cfg.vrr !== live.vrr_enabled)
             return false;
         if ((cfg.position?.x ?? 0) !== (live.logical?.x ?? 0) || (cfg.position?.y ?? 0) !== (live.logical?.y ?? 0))
             return false;
@@ -1430,6 +1438,238 @@ function isY900Panel(board, compositor, head, mm) {
     const width = head.physicalWidth || mm?.[0];
     const height = head.physicalHeight || mm?.[1];
     return width === 275 && height === 183 && !!head.modes?.some(m => m.width === 3840 && m.height === 2560);
+}
+
+// WLR, the board file and niri's JSON snapshot can arrive in any order.
+// A successful legacy niri response without the extension is definitive.
+function y900AwaitingSnapshot(board, compositor, head, niri) {
+    if (compositor !== "niri" || (board !== null && board !== "lenovo-tb522fu"))
+        return false;
+    if (!head)
+        return niri?.name === "DSI-1" && !!niri.y900_dfps;
+    if (head.name !== "DSI-1" || head.enabled === false
+            || !head.modes?.some(m => m.width === 3840 && m.height === 2560))
+        return false;
+    if (niri?.name !== head.name)
+        return true;
+    return board === null && !!niri.y900_dfps;
+}
+
+// A rollback snapshot captured before the first niri reply still contains
+// the transient WLR rate. Correct it once, never on later policy changes.
+function y900ResolveOriginal(original, live) {
+    if (!original || original.y900Dfps || !live?.y900Dfps)
+        return;
+    const manual = live.modes[live.current_mode];
+    if (!manual)
+        return;
+    const index = original.modes.findIndex(m => formatMode(m) === formatMode(manual));
+    if (index < 0)
+        return;
+    original.current_mode = index;
+    original.vrr_enabled = live.vrr_enabled;
+    original.y900Dfps = true;
+}
+
+function y900WriteGuard(protectedPanel, getRevision) {
+    const revision = getRevision();
+    return () => !protectedPanel || getRevision() === revision;
+}
+
+// Pending maps are replaced on every edit and on Discard.
+function y900EditGuard(current, state, settings) {
+    const changes = state.pendingChanges;
+    const niri = state.pendingNiriChanges;
+    const format = settings.displayNameMode;
+    return () => current() && changes === state.pendingChanges && niri === state.pendingNiriChanges
+        && format === settings.displayNameMode;
+}
+
+// The config watcher may signal success before the command exits or after it.
+function y900Reload(ops) {
+    let finished = false;
+    let loaded = false;
+    let accepted = false;
+    function check(ok) {
+        if (finished)
+            return;
+        const valid = ok && ops.current();
+        if (valid && !(loaded && accepted))
+            return;
+        finished = true;
+        ops.stop();
+        ops.done(valid);
+    }
+    ops.watch(() => {
+        loaded = true;
+        check(true);
+    }, () => check(false));
+    ops.reload(ok => {
+        accepted = ok;
+        check(ok);
+    });
+}
+
+// The file write cannot be revoked. Distinguish a rejected change from
+// a committed file whose reload or final panel state could not be verified.
+function y900Persist(tx, service, ops) {
+    if (!tx.current() || tx.content !== service.buildOutputsConfig(tx.data, tx.settings))
+        return ops.done(false);
+    ops.writing(true);
+    service.generateOutputsConfig(tx.data, tx.settings, ok => {
+        ops.writing(false);
+        if (!ok)
+            return ops.done(false);
+        tx.written = true;
+        if (!tx.current())
+            return ops.done(false);
+        y900Reload({
+            current: tx.current,
+            watch: ops.watch,
+            reload: ops.reload,
+            stop: ops.stop,
+            done: loaded => loaded ? ops.verify(ops.done) : ops.done(false)
+        });
+    });
+}
+
+function y900Request(output, settings) {
+    if (!output || settings?.disabled)
+        return null;
+    const mode = output.modes?.[output.current_mode];
+    if (mode?.width !== 3840 || mode.height !== 2560 || !Number.isInteger(mode.refresh_rate)
+            || (output.configured_mode && output.configured_mode !== formatMode(mode)))
+        return { invalid: true };
+    return { enabled: output.vrr_enabled === true && !settings?.vrrOnDemand, manual: mode.refresh_rate };
+}
+
+function y900Snapshot(text, connectors) {
+    try {
+        const reports = JSON.parse(text);
+        if (outputSetFingerprint(Object.keys(reports)) === connectors)
+            return reports["DSI-1"];
+    } catch (_) {}
+    return null;
+}
+
+function applyY900Commands(config, enabled, current, issue, done) {
+    if (!current())
+        return done(false);
+    // The service normally sends mode before VRR. Keep that order for Off
+    // but enter automatic mode before changing its fixed fallback.
+    if (!config.vrr || enabled)
+        return issue(config, done);
+    const rest = Object.assign({}, config);
+    delete rest.vrr;
+    issue({ vrr: true }, ok => {
+        if (!ok || !current())
+            return done(false);
+        issue(rest, done);
+    });
+}
+
+// The niri IPC command acknowledges the connector before the compositor
+// processes the request. Only retry snapshot reads, never the mode command.
+function verifyY900(request, operations) {
+    let finished = false;
+    let remaining = 6;
+    function finish(success) {
+        if (finished)
+            return;
+        finished = true;
+        operations.done(success && operations.current());
+    }
+    function read() {
+        if (finished || !operations.current())
+            return finish(false);
+        operations.read(report => {
+            if (finished || !operations.current())
+                return finish(false);
+            const state = report?.y900_dfps;
+            const scan = report?.modes?.[report.current_mode];
+            if (report?.name !== "DSI-1" || !state || state.fault !== false
+                    || (state.pending !== undefined && typeof state.pending !== "boolean"))
+                return finish(false);
+            if (!state.pending && scan?.width === 3840 && scan.height === 2560
+                    && state.enabled === request.enabled && state.manual_millihz === request.manual
+                    && (request.enabled ? [60, 120].includes(Math.round(scan.refresh_rate / 1000)) : scan.refresh_rate === request.manual))
+                return finish(true);
+            if (--remaining === 0)
+                return finish(false);
+            operations.defer(read);
+        });
+    }
+    if (request.invalid || !operations.current())
+        return finish(false);
+    operations.timeout(() => finish(false));
+    if (operations.apply)
+        operations.apply(success => success ? read() : finish(false));
+    else
+        read();
+}
+
+function y900DfpsState(board, compositor, head, niri) {
+    const policy = niri?.y900_dfps;
+    if (!policy || typeof policy.enabled !== "boolean" || !Number.isInteger(policy.manual_millihz)
+            || policy.manual_millihz <= 0 || (policy.fault !== undefined && typeof policy.fault !== "boolean")
+            || (policy.pending !== undefined && typeof policy.pending !== "boolean"))
+        return null;
+    if (!isY900Panel(board, compositor, head, niri.physical_size) || head.enabled === false || niri.name !== head.name)
+        return null;
+    const native = m => m.width === 3840 && m.height === 2560;
+    const manualIndex = head.modes.findIndex(m => native(m) && m.refresh === policy.manual_millihz);
+    if (manualIndex < 0 || ![60, 120].every(hz => head.modes.some(m => native(m) && Math.round(m.refresh / 1000) === hz)))
+        return null;
+    return { manualIndex, enabled: policy.enabled, fault: policy.fault === true };
+}
+
+// The DMS request socket owns the match. Its reply may arrive after the
+// display page was closed or replaced, so release stale subscriptions too.
+function y900MonitorWatch(bus, schedule) {
+    const iface = "org.gnome.Mutter.DisplayConfig";
+    const path = "/org/gnome/Mutter/DisplayConfig";
+    let generation = 0;
+    let watching = false;
+    let id = "";
+    function update(visible) {
+        const active = visible && bus.isConnected;
+        if (active === watching)
+            return;
+        watching = active;
+        const request = ++generation;
+        if (!active) {
+            const old = id;
+            id = "";
+            if (old && bus.isConnected)
+                bus.dbusUnsubscribe(old);
+            return;
+        }
+        bus.dbusSubscribe("session", iface, path, iface, "MonitorsChanged", response => {
+            const received = response?.result?.subscriptionId;
+            if (!received)
+                return;
+            if (request !== generation) {
+                if (bus.isConnected)
+                    bus.dbusUnsubscribe(received);
+                return;
+            }
+            id = received;
+            schedule();
+        });
+    }
+    function onSignal(subscriptionId) {
+        if (id && subscriptionId === id)
+            schedule();
+    }
+    return { update, onSignal };
+}
+
+function applyPendingMode(output, mode) {
+    if (output.configured_mode)
+        output.configured_mode = mode;
+    const index = output.modes.findIndex(m => formatMode(m) === mode);
+    if (index >= 0)
+        output.current_mode = index;
 }
 
 function y900Label(output, original) {

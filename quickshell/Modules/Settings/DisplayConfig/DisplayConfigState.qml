@@ -317,6 +317,8 @@ Singleton {
     }
 
     function updateProfileMonitors(profileId, enabledRawNames) {
+        if (enabledRawNames.includes("DSI-1") && waitForY900Snapshot())
+            return;
         readMonitorsJson(data => {
             const match = findConfigEntryById(data, profileId);
             if (!match) {
@@ -452,9 +454,14 @@ Singleton {
         }
         // Capture the entry being applied so disabled-output settings fields can read
         // scale/position/transform back even when wlr reports no logical viewport.
-        root.lastAppliedEntry = JSON.parse(JSON.stringify(configEntry));
+        const appliedEntry = JSON.parse(JSON.stringify(configEntry));
+        const waitForPanel = !!y900Dfps;
+        if (!waitForPanel)
+            root.lastAppliedEntry = appliedEntry;
         const outputsData = generateOutputsDataFromConfig(configEntry);
         const onWriteSuccess = () => {
+            if (waitForPanel)
+                root.lastAppliedEntry = appliedEntry;
             SessionData.setActiveDisplayProfile(CompositorService.compositor, configId);
             publishActiveProfileModes();
             if (isManual) {
@@ -521,6 +528,8 @@ Singleton {
     }
 
     function createProfile(profileName) {
+        if (waitForY900Snapshot())
+            return;
         const outputConfigs = buildCurrentOutputConfigs();
         const id = generateProfileId();
 
@@ -665,12 +674,22 @@ Singleton {
     function applyAutoConfig() {
         if (!profilesReady || manualActivation || !currentOutputSet.length)
             return;
+        if (y900AwaitingSnapshot) {
+            if (!y900Startup.running) {
+                y900Startup.start();
+                NiriService.fetchOutputs();
+            }
+            return;
+        }
         if (!SettingsData.displayProfileAutoSelect) {
             fallbackFromDisconnectedProfile();
             return;
         }
 
+        const current = y900WriteGuard();
         readMonitorsJson(data => {
+            if (!current())
+                return;
             const match = findConfigEntryByFingerprint(data, currentOutputSet, false);
             if (match) {
                 if (configEntryMatchesLiveLayout(match.entry)) {
@@ -695,7 +714,7 @@ Singleton {
             else
                 data.configurations.push(entry);
             writeMonitorsJson(data, success => {
-                if (!success)
+                if (!success || !current())
                     return;
                 const updated = JSON.parse(JSON.stringify(validatedProfiles));
                 updated[id] = {
@@ -784,10 +803,12 @@ Singleton {
     }
 
     onOutputsChanged: {
+        OutputModel.y900ResolveOriginal(originalOutputs?.["DSI-1"], outputs["DSI-1"]);
         allOutputs = buildAllOutputsMap();
         const newOutputSet = buildCurrentOutputSet();
         if (JSON.stringify(newOutputSet) === JSON.stringify(currentOutputSet))
             return;
+        outputSetRevision++;
         // Physical output set changed — pending tweaks belong to the previous setup
         if (hasPendingChanges)
             clearPendingChanges();
@@ -803,7 +824,10 @@ Singleton {
     Connections {
         target: WlrOutputService
         function onStateChanged() {
-            root.outputs = root.buildOutputsMap();
+            const updated = root.buildOutputsMap();
+            if (root.y900Dfps?.enabled && JSON.stringify(updated) === JSON.stringify(root.outputs))
+                return;
+            root.outputs = updated;
             root.reloadSavedOutputs();
         }
     }
@@ -835,6 +859,10 @@ Singleton {
         enabled: CompositorService.isNiri
         function onConfigReloaded() {
             root.include.check();
+            if (y900ReloadDeadline.loaded)
+                y900ReloadDeadline.loaded();
+            if (root.y900Dfps?.enabled)
+                root.reloadSavedOutputs();
         }
     }
 
@@ -1042,11 +1070,121 @@ Singleton {
                 "hardware": OutputModel.hyprlandHardware(live.lastIpcObject)
             };
         }
-        return OutputModel.outputsFromWlr(wlrOutputs, liveMonitors);
+        return OutputModel.outputsFromWlr(wlrOutputs, liveMonitors, y900Dfps);
     }
 
     function backendFetchOutputs() {
         WlrOutputService.requestState();
+    }
+
+    property var y900Preview: null
+    property bool y900Writing: false
+    readonly property bool y900Busy: y900Deadline.running || y900Writing || y900ReloadDeadline.running
+
+    Timer {
+        id: y900ReloadDeadline
+        property var loaded: null
+        property var expire: null
+        interval: Timing.mediaPlaybackHold
+        repeat: false
+        onTriggered: expire()
+    }
+
+    Timer {
+        id: y900Deadline
+        property var expire: null
+        interval: Timing.mediaPlaybackHold
+        repeat: false
+        onTriggered: expire()
+    }
+
+    Timer {
+        id: y900Retry
+        property var readSnapshot: null
+        interval: Timing.debounceSlow
+        repeat: false
+        onTriggered: readSnapshot()
+    }
+
+    function y900Transaction(data, settings) {
+        if (!y900Dfps)
+            return null;
+        for (const name in data) {
+            if (getLiveNiriOutputName(name, data[name]) !== "DSI-1")
+                continue;
+            const request = OutputModel.y900Request(data[name], NiriService.outputSettingsFor(data[name], name, settings));
+            if (request) {
+                const connectors = outputSetFingerprint(Object.keys(NiriService.outputs));
+                const guard = y900WriteGuard();
+                const current = () => guard() && !!root.y900Dfps && connectors === outputSetFingerprint(Object.keys(NiriService.outputs));
+                const content = NiriService.buildOutputsConfig(data, settings);
+                return { data, settings, request, connectors, current, content };
+            }
+        }
+        return null;
+    }
+
+    function verifyY900Change(tx, apply, callback) {
+        if (y900Busy || !tx.current()) {
+            callback(false);
+            return;
+        }
+        let active = true;
+        const current = () => active && tx.current() && !!root.y900Dfps;
+        OutputModel.verifyY900(tx.request, {
+            current,
+            timeout: expire => {
+                y900Deadline.expire = expire;
+                y900Deadline.start();
+            },
+            apply: apply ? done => applyNiriLiveOutputsConfig(tx.data, tx.settings, done, current) : null,
+            read: receive => {
+                Proc.runCommand("y900-verify-output", ["niri", "msg", "-j", "outputs"], (text, code) => {
+                    receive(code === 0 ? OutputModel.y900Snapshot(text, tx.connectors) : null);
+                });
+            },
+            defer: read => {
+                y900Retry.readSnapshot = read;
+                y900Retry.restart();
+            },
+            done: ok => {
+                active = false;
+                y900Deadline.stop();
+                y900Retry.stop();
+                y900Deadline.expire = null;
+                y900Retry.readSnapshot = null;
+                NiriService.fetchOutputs();
+                callback(ok);
+            }
+        });
+    }
+
+    function persistY900(tx, callback) {
+        if (y900Busy)
+            return callback(false);
+        OutputModel.y900Persist(tx, NiriService, {
+            writing: active => { root.y900Writing = active; },
+            watch: (loaded, expire) => {
+                y900ReloadDeadline.loaded = loaded;
+                y900ReloadDeadline.expire = expire;
+                y900ReloadDeadline.start();
+            },
+            reload: done => Proc.runCommand("niri-reload-output-config", ["niri", "msg", "action", "load-config-file"],
+                                            (_, code) => done(code === 0)),
+            stop: () => {
+                y900ReloadDeadline.stop();
+                y900ReloadDeadline.loaded = null;
+                y900ReloadDeadline.expire = null;
+            },
+            verify: done => verifyY900Change(tx, false, done),
+            done: confirmed => {
+                if (!confirmed && tx.written)
+                    ToastService.showError(I18n.tr("Display setup failed"), I18n.localeCandidates().includes("zh")
+                        ? I18n.tr("已写入 outputs.kdl，但未确认重载后的内屏状态。请检查显示设置和文件。")
+                        : I18n.tr("Wrote outputs.kdl but could not confirm the panel state after reload. Check the file and display settings."), "", "display-config");
+                callback(confirmed);
+            }
+        });
     }
 
     function backendWriteOutputsConfig(outputsData, settingsOrCallback, maybeCallback) {
@@ -1055,6 +1193,10 @@ Singleton {
         const hasExplicitSettings = settings !== null && settings !== undefined;
 
         function finish(success) {
+            // Successful niri commands already fetch outputs. Failed commands can
+            // still leave a changed manual rate or a latched DFPS fault.
+            if (!success && root.y900Dfps)
+                NiriService.fetchOutputs();
             if (callback)
                 callback(success);
         }
@@ -1063,12 +1205,22 @@ Singleton {
         case "niri":
             {
                 const niriSettings = hasExplicitSettings ? settings : buildMergedNiriSettings();
+                if (waitForY900Snapshot())
+                    return finish(false);
+                const tx = y900Transaction(outputsData, niriSettings);
+                if (tx) {
+                    if (y900Preview)
+                        return finish(false);
+                    verifyY900Change(tx, true, ok => ok ? persistY900(tx, finish) : finish(false));
+                    return;
+                }
+                const current = y900WriteGuard();
                 NiriService.generateOutputsConfig(outputsData, niriSettings, success => {
-                    if (!success) {
+                    if (!success || !current()) {
                         finish(false);
                         return;
                     }
-                    reloadAndApplyNiriLiveOutputsConfig(outputsData, niriSettings, finish);
+                    reloadAndApplyNiriLiveOutputsConfig(outputsData, niriSettings, success => finish(success && current()), current);
                 });
                 break;
             }
@@ -1116,7 +1268,7 @@ Singleton {
         return "";
     }
 
-    function applyNiriLiveOutputsConfig(outputsData, niriSettings, callback) {
+    function applyNiriLiveOutputsConfig(outputsData, niriSettings, callback, current) {
         const names = Object.keys(outputsData || {});
         let pending = 0;
         let failed = false;
@@ -1135,7 +1287,9 @@ Singleton {
                 continue;
 
             const identifier = getNiriOutputIdentifier(output, outputName);
-            const settings = niriSettings?.[outputName] || niriSettings?.[identifier] || {};
+            const settings = current && liveName === "DSI-1" && y900Dfps
+                ? NiriService.outputSettingsFor(output, outputName, niriSettings)
+                : niriSettings?.[outputName] || niriSettings?.[identifier] || {};
             const config = {};
 
             if (settings.disabled === true)
@@ -1165,22 +1319,32 @@ Singleton {
             }
 
             pending++;
-            NiriService.applyOutputConfig(liveName, config, success => {
+            const completed = success => {
                 failed = failed || !success;
                 pending--;
                 if (pending === 0) {
                     WlrOutputService.requestState();
                     done(!failed);
                 }
-            });
+            };
+            if (current && liveName === "DSI-1") {
+                OutputModel.applyY900Commands(config, y900Dfps?.enabled, current,
+                    (command, done) => NiriService.applyOutputConfig(liveName, command, done), completed);
+            } else {
+                NiriService.applyOutputConfig(liveName, config, completed);
+            }
         }
 
         if (pending === 0)
             done(true);
     }
 
-    function reloadAndApplyNiriLiveOutputsConfig(outputsData, niriSettings, callback) {
+    function reloadAndApplyNiriLiveOutputsConfig(outputsData, niriSettings, callback, current) {
         Proc.runCommand("niri-reload-output-config", ["niri", "msg", "action", "load-config-file"], () => {
+            if (!current()) {
+                callback(false);
+                return;
+            }
             applyNiriLiveOutputsConfig(outputsData, niriSettings, callback);
         });
     }
@@ -1247,16 +1411,8 @@ Singleton {
                 result[outputName].logical.x = changes.position.x;
                 result[outputName].logical.y = changes.position.y;
             }
-            if (changes.mode !== undefined && result[outputName].modes) {
-                if (result[outputName].configured_mode)
-                    result[outputName].configured_mode = changes.mode;
-                for (var i = 0; i < result[outputName].modes.length; i++) {
-                    if (formatMode(result[outputName].modes[i]) === changes.mode) {
-                        result[outputName].current_mode = i;
-                        break;
-                    }
-                }
-            }
+            if (changes.mode !== undefined && result[outputName].modes)
+                OutputModel.applyPendingMode(result[outputName], changes.mode);
             if (changes.scale !== undefined && result[outputName].logical)
                 result[outputName].logical.scale = changes.scale;
             if (changes.transform !== undefined && result[outputName].logical)
@@ -1302,21 +1458,88 @@ Singleton {
         outputs = updatedOutputs;
     }
 
-    FileView {
-        id: y900Board
-        path: "/etc/tb522fu/board"
-        preload: true
-        printErrors: false
-        property string boardId: ""
-        onLoaded: boardId = text().trim()
-        onLoadFailed: boardId = ""
-    }
-
     function isY900Panel(outputName) {
         if (!CompositorService.isNiri || outputName !== "DSI-1")
             return false;
         const head = wlrOutputs.find(o => o.name === outputName);
-        return OutputModel.isY900Panel(y900Board.boardId, CompositorService.compositor, head, NiriService.outputs[outputName]?.physical_size);
+        return OutputModel.isY900Panel(RefreshRateService.y900BoardId, CompositorService.compositor, head, NiriService.outputs[outputName]?.physical_size);
+    }
+
+    readonly property var y900Dfps: RefreshRateService.y900Dfps
+    property int outputSetRevision: 0
+    readonly property bool y900AwaitingSnapshot: !!outputs["DSI-1"] && RefreshRateService.y900AwaitingSnapshot
+    onY900AwaitingSnapshotChanged: {
+        outputSetRevision++;
+        if (!y900AwaitingSnapshot && y900Startup.running) {
+            y900Startup.stop();
+            autoSelectDebounceTimer.restart();
+        }
+    }
+
+    function waitForY900Snapshot() {
+        if (!y900AwaitingSnapshot || (RefreshRateService.y900BoardId !== "lenovo-tb522fu" && !NiriService.outputs["DSI-1"]?.y900_dfps))
+            return false;
+        NiriService.fetchOutputs();
+        ToastService.showError(I18n.tr("Display setup failed"), I18n.localeCandidates().includes("zh")
+            ? I18n.tr("正在读取内屏的手动档位。请稍后重试。")
+            : I18n.tr("Waiting for the panel's fixed rate. Try again shortly."), "", "display-config");
+        return true;
+    }
+
+    // Skip automatic writes if niri has not reported the manual rate.
+    Timer {
+        id: y900Startup
+        interval: Timing.hold
+        repeat: false
+        onTriggered: root.log.warn("Y900 output snapshot unavailable, skipping automatic profile selection")
+    }
+
+    function y900WriteGuard() {
+        return OutputModel.y900WriteGuard(!!y900Dfps || y900AwaitingSnapshot, () => root.outputSetRevision);
+    }
+
+    property bool y900CardVisible: false
+    readonly property var y900Watch: OutputModel.y900MonitorWatch(DMSService, () => y900Refresh.restart())
+    onY900CardVisibleChanged: Qt.callLater(syncY900Watch)
+
+    function syncY900Watch() {
+        y900Watch.update(y900CardVisible);
+        if (y900CardVisible)
+            y900Refresh.restart();
+        else
+            y900Refresh.stop();
+    }
+
+    Connections {
+        target: DMSService
+        function onConnectionStateChanged() {
+            root.y900Watch.update(root.y900CardVisible);
+        }
+        function onDbusSignalReceived(subscriptionId, data) {
+            root.y900Watch.onSignal(subscriptionId);
+        }
+    }
+
+    // Niri publishes MonitorsChanged even when only the fault bit changed.
+    // The outputs query itself reads a snapshot without emitting the signal.
+    Timer {
+        id: y900Refresh
+        interval: Timing.debounceSlow
+        repeat: false
+        onTriggered: {
+            if (root.y900CardVisible)
+                NiriService.fetchOutputs();
+        }
+    }
+
+    // Niri and WLR deliver events independently. A manual change may not change scanout.
+    onY900DfpsChanged: {
+        const panel = outputs["DSI-1"];
+        if (!panel)
+            return;
+        if (y900Dfps && panel.y900Dfps && panel.current_mode === y900Dfps.manualIndex && panel.vrr_enabled === y900Dfps.enabled)
+            return;
+        outputs = buildOutputsMap();
     }
 
     function y900LogicalSizes(output, name) {
@@ -1525,7 +1748,7 @@ Singleton {
     }
 
     function applyChanges() {
-        if (!hasPendingChanges)
+        if (!hasPendingChanges || validatingConfig || y900Busy || y900Preview || waitForY900Snapshot())
             return;
         if (readOnly) {
             include.showReadOnlyWarning();
@@ -1548,8 +1771,10 @@ Singleton {
                 changeDescriptions.push(outputName + ": " + I18n.tr("Scale") + " → " + changes.scale);
             if (changes.transform)
                 changeDescriptions.push(outputName + ": " + I18n.tr("Transform") + " → " + getTransformLabel(changes.transform));
-            if (changes.vrr !== undefined)
-                changeDescriptions.push(outputName + ": " + "VRR" + " → " + (changes.vrr ? I18n.tr("Enabled") : I18n.tr("Disabled")));
+            if (changes.vrr !== undefined) {
+                const label = y900Dfps && outputName === "DSI-1" ? I18n.tr("Variable refresh rate") + " (60/120 Hz)" : "VRR";
+                changeDescriptions.push(outputName + ": " + label + " → " + (changes.vrr ? I18n.tr("Enabled") : I18n.tr("Disabled")));
+            }
         }
 
         for (const outputId in pendingNiriChanges) {
@@ -1624,9 +1849,18 @@ Singleton {
         validatingConfig = true;
         validationError = "";
 
+        const current = y900WriteGuard();
         const mergedOutputs = buildOutputsWithPendingChanges();
         const mergedNiriSettings = buildMergedNiriSettings();
-        const configContent = NiriService.buildOutputsConfig(mergedOutputs, mergedNiriSettings);
+        const tx = y900Transaction(mergedOutputs, mergedNiriSettings);
+        if (tx) {
+            tx.topology = tx.current;
+            tx.current = OutputModel.y900EditGuard(tx.current, root, SettingsData);
+            tx.profiles = buildCurrentOutputConfigs();
+            tx.original = originalOutputs || outputs;
+            tx.originalSettings = originalNiriSettings || SessionData.niriOutputSettings;
+        }
+        const configContent = tx?.content ?? NiriService.buildOutputsConfig(mergedOutputs, mergedNiriSettings);
 
         const configDir = Paths.strip(StandardPaths.writableLocation(StandardPaths.ConfigLocation));
         const tempFile = configDir + "/niri/dms/.outputs-validate-tmp.kdl";
@@ -1641,9 +1875,22 @@ Singleton {
             Proc.runCommand("niri-validate-config", ["sh", "-c", `niri validate -c "${tempFile}" 2>&1`], (validateOutput, validateExitCode) => {
                 validatingConfig = false;
                 Proc.runCommand("niri-validate-cleanup", ["rm", "-f", tempFile], () => {});
+                if (!current() || (tx && !tx.current()))
+                    return;
                 if (validateExitCode !== 0) {
                     validationError = validateOutput.trim() || I18n.tr("Invalid configuration");
                     ToastService.showError(I18n.tr("Config validation failed"), validationError, "", "display-config");
+                    return;
+                }
+                if (tx) {
+                    validatingConfig = true;
+                    verifyY900Change(tx, true, ok => {
+                        validatingConfig = false;
+                        if (!ok)
+                            return y900NotConfirmed(tx);
+                        y900Preview = tx;
+                        changesApplied(changeDescriptions);
+                    });
                     return;
                 }
                 changesApplied(changeDescriptions);
@@ -1741,23 +1988,62 @@ Singleton {
         }
     }
 
+    function y900NotConfirmed(tx) {
+        if (tx.current())
+            discardChanges();
+        if (tx.written)
+            return;
+        ToastService.showError(I18n.tr("Display setup failed"),
+            I18n.localeCandidates().includes("zh")
+                ? I18n.tr("未能确认内屏刷新率。请检查当前档位和已保存的配置。")
+                : I18n.tr("Could not confirm the panel rate. Check the current mode and saved settings."), "", "display-config");
+    }
+
     function confirmChanges(profileId) {
-        const outputConfigs = buildCurrentOutputConfigs();
-        lastAppliedEntry = {
-            outputs: outputConfigs
+        const tx = y900Preview;
+        if (!tx)
+            return saveConfirmedChanges(profileId, buildCurrentOutputConfigs());
+        if (validatingConfig)
+            return;
+        validatingConfig = true;
+        const finish = ok => {
+            validatingConfig = false;
+            y900Preview = null;
+            if (!ok || !tx.current())
+                return y900NotConfirmed(tx);
+            if (formatChanged)
+                SettingsData.saveSettings();
+            commitNiriSettingsChanges();
+            saveConfirmedChanges(profileId, tx.profiles, tx.current);
+        };
+        // The panel may have faulted or been unplugged during the countdown.
+        verifyY900Change(tx, false, ok => ok ? persistY900(tx, finish) : finish(false));
+    }
+
+    function saveConfirmedChanges(profileId, outputConfigs, current) {
+        const complete = () => {
+            lastAppliedEntry = { outputs: outputConfigs };
+            clearPendingChanges();
+            changesConfirmed();
         };
 
         readMonitorsJson(data => {
+            if (current && !current())
+                return;
             const match = profileId ? findConfigEntryById(data, profileId) : findConfigEntryByFingerprint(data, currentOutputSet, true);
             if (!match)
-                return;
+                return complete();
+            if (current)
+                data = JSON.parse(JSON.stringify(data));
             data.configurations[match.index] = {
                 "id": match.entry.id,
                 "name": match.entry.name || "",
                 "outputs": outputConfigs
             };
+            if (current && !current())
+                return;
             writeMonitorsJson(data, success => {
-                if (!success || !profileId)
+                if (!success || !profileId || (current && !current()))
                     return;
                 const updated = JSON.parse(JSON.stringify(validatedProfiles));
                 if (updated[profileId]) {
@@ -1766,13 +2052,28 @@ Singleton {
                     publishActiveProfileModes();
                 }
             });
+            complete();
         });
-
-        clearPendingChanges();
-        changesConfirmed();
     }
 
     function revertChanges() {
+        const tx = y900Preview;
+        if (tx) {
+            if (validatingConfig)
+                return;
+            y900Preview = null;
+            if (tx.current() && y900Dfps && !y900Dfps.fault) {
+                discardChanges();
+                applyNiriLiveOutputsConfig(tx.original, tx.originalSettings, ok => {
+                    if (!ok && tx.topology())
+                        NiriService.fetchOutputs();
+                }, tx.topology);
+            } else if (tx.current()) {
+                y900NotConfirmed(tx);
+            }
+            changesReverted();
+            return;
+        }
         const hadFormatChange = originalDisplayNameMode !== "";
         const hadNiriChanges = originalNiriSettings !== null;
         const hadHyprlandChanges = originalHyprlandSettings !== null;

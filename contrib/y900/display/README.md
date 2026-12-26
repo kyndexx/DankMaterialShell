@@ -15,31 +15,101 @@ The WLR backend [marks support when it receives an adaptive-sync event](../../..
 niri can report a request with no connector capability. A note explains this
 when niri reports `vrr_supported=false`. The switch stays under user control.
 
-## Planned controls after hardware validation
+## Capability-gated discrete refresh (local experiment)
 
 The deployed overlay from `c2e2e17` still says “等效桌面尺寸”.
 The local wording change in `33173f8` labels the same scaling-only behavior.
 There is no separate low-resolution toggle.
 
-1. Validate seamless mode changes first. Only on the matched Y900 panel,
-   reuse the variable refresh row for **discrete** switching between 60 Hz
-   when idle and 120 Hz during interaction or sustained movement. Explain
-   this behavior beside the control. Off must restore the user's saved fixed
-   rate. Automatic mode reports must never replace that saved choice.
-   Keep external displays and hardware VRR capability reporting unchanged.
-2. After validating real compositor rendering and DPU enlargement, replace
-   the scaling preset row with “渲染分辨率” (Rendering resolution). Offer
-   3840 × 2560 by default and 1920 × 1280 on request. Keep the separate
-   scale row and the native panel mode. Verify return to full rendering
-   before enabling this selector.
+Do not deploy this experiment before validating the compositor and seamless
+60/120 Hz transitions. The existing variable refresh row exposes the new
+behavior only if the matched panel has both native modes and niri reports
+`y900_dfps` with a boolean `enabled` and a matching `manual_millihz`.
+The optional boolean `fault` indicates a suspended policy. Older niri builds
+keep the original controls. External monitors retain their own VRR behavior.
 
-Keep each row unchanged until its own path has passed validation. Neither planned feature is enabled by this overlay.
+* On writes the existing `variable-refresh-rate` setting. Niri handles
+  60 Hz at rest and 120 Hz during touch, scrolling or motion. The two fixed
+  timings do not use hardware VRR. Existing on-demand settings remain visible
+  until the user chooses On or Off. On-demand alone does not enable DFPS.
+* Off restores the fixed mode. Selecting a mode queues Off and the new rate
+  together. Transitions to or from 30, 90 or 144 Hz may still flicker.
+  After a fault, apply Off or select a fixed mode. If niri still reports a
+  fault with the policy off, the warning stays visible and only the
+  automatic control is disabled. Manual mode selection remains available.
+  Opening the panel card and applying changes refresh niri IPC even without
+  a WLR mode event. No background polling is needed.
+* `NiriService` reads JSON directly from `niri msg -j outputs`. This niri
+  revision has no IPC output-change event. While the Y900 card is visible,
+  DMS subscribes to the session bus `org.gnome.Mutter.DisplayConfig` signal
+  `MonitorsChanged`. A one-shot debounce coalesces notifications before
+  reading the snapshot, including faults without WLR mode changes. This
+  requires niri's D-Bus display service and the DMS D-Bus connection.
+  Otherwise reopen the card to refresh. The WLR backend supplies connector
+  modes. The settings model uses the manual rate for the mode row, profiles,
+  rollback and `outputs.kdl`. Niri's `current_mode` reflects the KMS mode.
+  A late driver fault makes physical refresh uncertain. The shell's separate
+  battery/AC refresh overrides skip this panel while the capability exists,
+  including fixed mode. All refresh and verification timers are one-shot.
+  No helper stays running.
+* On startup, automatic profile selection waits for board identification
+  and the niri snapshot when necessary. A legacy response without the
+  extension uses the original profile logic. A timeout skips the automatic
+  write instead of saving a temporary scanout rate. A late snapshot repairs
+  an early rollback copy once. If the identified tablet still lacks a
+  snapshot, Apply and profile creation request one and ask you to retry.
+  A changed output set invalidates outstanding validation and reload callbacks.
+
+### Apply, confirm and recover
+
+Choose the fixed fallback and the desired switch state, then press **Apply**.
+DMS validates the generated KDL, sends temporary commands and reads the
+connector set, fixed rate, switch, scanout and fault from niri. A pending
+presentation is retried by reading up to six snapshots within a deadline.
+The mode command is never retried. A fault, timeout or missing health bit
+blocks confirmation. Inspect the current layout after a failure, since some
+temporary commands may already have succeeded.
+
+**Revert** requests the previous settings on the same healthy topology.
+**Confirm** checks the panel again before invoking the standard DMS writer.
+Edits, Discard or a changed connector set invalidate older callbacks.
+After writing, DMS requires a successful reload command, a successful niri
+config notification and fresh panel readback before saving the profile.
+The notification has no transaction ID. Avoid concurrent edits from other
+tools. An issued file write cannot be recalled. If the post-write check
+fails, inspect `outputs.kdl` and the active monitors before applying again.
+These checks cannot establish flicker, physical timing or power savings.
+
+Before release, test both event arrival orders, apply and revert each fixed
+mode, leave an edit pending across several transitions and change only scale.
+Verify the manual rate in the profile and KDL, check a second monitor, and
+test the fault message. Verify scanout and flicker independently on hardware.
+
+## Rendering resolution after hardware validation
+
+Once real compositor rendering and DPU enlargement work, replace the scaling
+preset row with “渲染分辨率” (Rendering resolution). Offer 3840 × 2560 by
+default and 1920 × 1280 on request. Keep the separate scale row and native
+panel mode. Verify return to full rendering before enabling this selector.
 
 ## Check and stage
 
-From this checkout run `node --test quickshell/tests/output-model.test.mjs`.
-Check matching and mismatching outputs, all eight transforms, the saved key,
-the number of choices and the scale sent to niri.
+From the checkout root, run the model tests, synthetic KDL round trips and
+Qt tests. The service tests combine command ordering, staged KDL and readback
+with synthetic transport errors. The Qt 6 tests simulate a pending frame
+followed by success, failure or timeout without a running compositor.
+
+```sh
+node --test quickshell/tests/output-model.test.mjs
+node contrib/y900/display/tests/test-niri-config.mjs
+qmltestrunner -platform offscreen -input contrib/y900/display/tests
+```
+
+For parser validation on a development host with the target niri build,
+pass `--emit NEW_DIRECTORY` to the second command. Its parent must exist
+and the target must be new. Run `niri validate -c` on each emitted KDL.
+The fixtures exercise all five fixed rates, both temporary scanout rates,
+an external monitor and on-demand VRR. They contain no live settings.
 
 The optional user override targets `dux-shell-touch 1:2.2.0.r6408.g1bd3f236-1`.
 Apply it from the checkout root only on the matching Y900 login after the
@@ -50,6 +120,7 @@ base="$HOME/.local/share/tb522fu-dux-display"
 units="$HOME/.config/systemd/user/dms.service.d"
 install -d -m 0700 "$base" "$units"
 install -m 0600 contrib/y900/display/launch.py quickshell/Common/OutputModel.js \
+  quickshell/Services/RefreshRateService.qml \
   quickshell/Modules/Settings/DisplayConfig/OutputCard.qml \
   quickshell/Modules/Settings/DisplayConfig/DisplayConfigState.qml "$base/"
 install -m 0600 contrib/y900/display/95-tb522fu-display.conf "$units/"
@@ -57,15 +128,17 @@ systemctl --user daemon-reload
 ```
 
 Use the next normal login to apply the override. The Python launcher checks
-the package, cache revision and three original source digests. It merges
+the package, cache revision and four original source digests. It merges
 the QML into a private service runtime directory, then replaces itself with
 the Dux service. No additional process or polling timer stays active.
 The packaged UI remains the fallback on a mismatch. Check the user journal
 for `Y900 display UI: ready` and verify `dms.service` and
 `tb522fu-ambient.service` after startup. Leave the runtime directory alone.
 
-To revert, remove only the installed `95-tb522fu-display.conf`, run
+To revert the policy, apply Off and verify the fixed rate first. Removing
+only the shell overlay leaves the compositor setting intact. To revert the
+overlay, remove only the installed `95-tb522fu-display.conf`, run
 `systemctl --user daemon-reload` and return through the normal login.
-After verifying the packaged shell, remove the four override files from
+After verifying the packaged shell, remove the five override files from
 the private directory. If you manually changed the scale, restore that
 preference separately in Settings.

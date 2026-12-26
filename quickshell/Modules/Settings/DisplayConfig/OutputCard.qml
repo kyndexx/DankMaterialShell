@@ -34,12 +34,20 @@ Column {
     }
     readonly property bool isActive: isConnected && !isDisabled && !isLeased
     readonly property bool y900Panel: DisplayConfigState.isY900Panel(outputName)
+    readonly property bool y900Dfps: y900Panel && DisplayConfigState.y900Dfps !== null
     readonly property bool chinese: I18n.localeCandidates().includes("zh")
     readonly property bool vrrSupported: DisplayConfigState.outputs[outputName]?.vrr_supported ?? false
     readonly property bool hasColorControls: isActive && ICCService.outputNames.indexOf(outputName) !== -1
 
     width: parent?.width ?? 0
     spacing: Theme.spacingS
+
+    Binding {
+        target: DisplayConfigState
+        property: "y900CardVisible"
+        when: root.y900Panel && root.isConnected
+        value: root.visible
+    }
 
     SettingsCard {
         width: parent.width
@@ -82,6 +90,13 @@ Column {
             visible: root.isActive
             settingKey: "displayOutputMode"
             text: I18n.tr("Resolution & refresh")
+            description: {
+                if (root.y900Dfps)
+                    return root.chinese ? I18n.tr("这里显示手动档位。选档会关闭自动切换。") : I18n.tr("This shows the fixed rate. Selecting a mode turns off automatic switching.");
+                if (root.y900Panel && !root.vrrSupported && NiriService.outputs[root.outputName]?.vrr_supported === false)
+                    return root.chinese ? I18n.tr("当前驱动只报告固定刷新率。") : I18n.tr("The driver reports fixed rates only.");
+                return "";
+            }
             currentValue: {
                 const pendingMode = DisplayConfigState.getPendingValue(root.outputName, "mode");
                 if (pendingMode)
@@ -100,6 +115,8 @@ Column {
             }
             onValueChanged: value => {
                 DisplayConfigState.setPendingChange(root.outputName, "mode", value);
+                if (root.y900Dfps)
+                    refreshRow.setRefresh(false, false);
                 const snapped = DisplayConfigState.snapScale(root.outputName, root.outputData, scaleRow.currentScale);
                 if (!isNaN(snapped) && Math.abs(snapped - scaleRow.currentScale) > scaleRow.scaleTolerance)
                     DisplayConfigState.setPendingChange(root.outputName, "scale", snapped);
@@ -266,23 +283,40 @@ Column {
         }
 
         SettingsDropdownRow {
-            visible: root.isActive && root.vrrSupported && CompositorService.isNiri
-            description: root.y900Panel && NiriService.outputs[root.outputName]?.vrr_supported === false
-                ? (root.chinese ? I18n.tr("当前驱动只报告固定刷新率，打开此开关不代表可变刷新率生效。") : I18n.tr("The driver reports fixed rates only. This switch cannot confirm variable refresh."))
-                : ""
+            id: refreshRow
+            readonly property bool demandSelected: !!DisplayConfigState.getNiriSetting(root.outputData, root.outputName, "vrrOnDemand", false)
+            readonly property bool faultAfterOff: root.y900Dfps && !!DisplayConfigState.y900Dfps?.fault && !DisplayConfigState.y900Dfps.enabled
+            visible: root.isActive && (root.vrrSupported || root.y900Dfps) && CompositorService.isNiri
+            enabled: !faultAfterOff
+            description: {
+                if (root.y900Dfps) {
+                    if (faultAfterOff)
+                        return root.chinese ? I18n.tr("已关闭自动切换，但故障仍未解除。请在上方手动选择其他固定档位。") : I18n.tr("Automatic switching is off. The fault persists. Select a different fixed rate above.");
+                    if (DisplayConfigState.y900Dfps?.fault)
+                        return root.chinese ? I18n.tr("自动切换已暂停。请选择关闭并应用，或在上方手动选择固定档位。") : I18n.tr("Automatic switching paused after an error. Apply Off or select a fixed rate above.");
+                    return root.chinese
+                        ? I18n.tr("静止时 60 Hz，触摸、滑动或画面运动时 120 Hz。两档切换不使用硬件 VRR。关闭恢复手动档位。切入或切出其他档位时可能闪屏。")
+                        : I18n.tr("On switches between 60 Hz at rest and 120 Hz on touch, scrolling or motion without using hardware VRR. Off restores the fixed rate. Switching to or from other rates may flicker.");
+                }
+                if (root.y900Panel && NiriService.outputs[root.outputName]?.vrr_supported === false)
+                    return root.chinese ? I18n.tr("当前驱动只报告固定刷新率，打开此开关不代表可变刷新率生效。") : I18n.tr("The driver reports fixed rates only. This switch cannot confirm variable refresh.");
+                return "";
+            }
             text: I18n.tr("Variable refresh rate")
-            options: [I18n.tr("Off"), I18n.tr("On"), I18n.tr("On-demand", "variable refresh rate option on niri")]
+            options: root.y900Dfps && !demandSelected ? [I18n.tr("Off"), I18n.tr("On")]
+                : [I18n.tr("Off"), I18n.tr("On"), I18n.tr("On-demand", "variable refresh rate option on niri")]
             currentValue: {
-                void (DisplayConfigState.pendingNiriChanges);
-                if (DisplayConfigState.getNiriSetting(root.outputData, root.outputName, "vrrOnDemand", false))
+                if (demandSelected)
                     return I18n.tr("On-demand");
                 const pendingVrr = DisplayConfigState.getPendingValue(root.outputName, "vrr");
                 const vrrEnabled = pendingVrr !== undefined ? pendingVrr : (DisplayConfigState.outputs[root.outputName]?.vrr_enabled ?? false);
                 return vrrEnabled ? I18n.tr("On") : I18n.tr("Off");
             }
-            onValueChanged: value => {
-                DisplayConfigState.setPendingChange(root.outputName, "vrr", value !== I18n.tr("Off"));
-                DisplayConfigState.setNiriSetting(root.outputData, root.outputName, "vrrOnDemand", value === I18n.tr("On-demand") || null);
+            onValueChanged: value => setRefresh(value !== I18n.tr("Off"), value === I18n.tr("On-demand"))
+            function setRefresh(enabled, demand) {
+                DisplayConfigState.setPendingChange(root.outputName, "vrr", enabled);
+                if (!root.y900Dfps || demandSelected || demand)
+                    DisplayConfigState.setNiriSetting(root.outputData, root.outputName, "vrrOnDemand", demand || null);
             }
         }
 

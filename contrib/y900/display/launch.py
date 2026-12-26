@@ -13,6 +13,7 @@ SERVICE = "/usr/libexec/dux-shell/dms-service"
 REVISION = "9a2f8a5a00c5f636"
 PACKAGE = "dux-shell-touch 1:2.2.0.r6408.g1bd3f236-1"
 SOURCES = {
+    "Services/RefreshRateService.qml": "e3877ba5707ae8d1818d284be594f11a4ce8be3325e7cdf4037439e9835e8897",
     "Common/OutputModel.js": "be19435d76d0b8919f96527f88e9ddba6566d94295e038625516d0a8390dbec7",
     "Modules/Settings/DisplayConfig/OutputCard.qml": "19b1f74a6923644c2e4f00271e281ef582ecdddb9f1d05127ce1a574578204b1",
     "Modules/Settings/DisplayConfig/DisplayConfigState.qml": "575cc685de66747bfaa18d782f47fc6c1e2e413f1352205d5b97faaf657fd9d2",

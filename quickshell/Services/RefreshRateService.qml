@@ -16,6 +16,29 @@ Singleton {
     readonly property int batteryRefreshRateTarget: 60000
     readonly property int batteryRefreshRateTolerance: 1000
 
+    FileView {
+        id: y900Board
+        path: "/etc/tb522fu/board"
+        preload: true
+        printErrors: false
+        property var boardId: null
+        onLoaded: boardId = text().trim()
+        onLoadFailed: boardId = ""
+    }
+
+    readonly property string y900BoardId: y900Board.boardId ?? ""
+    readonly property bool y900AwaitingSnapshot: CompositorService.isNiri
+        && OutputModel.y900AwaitingSnapshot(y900Board.boardId, CompositorService.compositor,
+                                          WlrOutputService.outputs.find(o => o.name === "DSI-1"), NiriService.outputs["DSI-1"])
+    onY900AwaitingSnapshotChanged: {
+        if (!y900AwaitingSnapshot && SettingsData.lowerDisplayRefreshRateOnBattery)
+            requestSync("output-change");
+    }
+    readonly property var y900Dfps: CompositorService.isNiri
+        ? OutputModel.y900DfpsState(y900BoardId, CompositorService.compositor,
+                                    WlrOutputService.outputs.find(o => o.name === "DSI-1"), NiriService.outputs["DSI-1"])
+        : null
+
     property int _resumeRecoveryAttempt: 0
     readonly property var _resumeRecoveryIntervals: [1000, 5000, 15000, 30000]
     property var _lastAppliedTargets: ({})
@@ -275,6 +298,9 @@ Singleton {
             const outputs = NiriService.outputs || {};
             const applied = [];
             for (const name in outputs) {
+                // DFPS owns both the automatic rates and the explicit fixed-rate fallback.
+                if (name === "DSI-1" && (y900Dfps || y900AwaitingSnapshot))
+                    continue;
                 const currentMode = OutputModel.niriCurrentMode(outputs[name]);
                 const target = computeTargetMode(name, outputs[name], "niri");
                 if (!target || !target.value)
@@ -344,6 +370,8 @@ Singleton {
             const outputs = NiriService.outputs || {};
             const applied = [];
             for (const name in outputs) {
+                if (name === "DSI-1" && (y900Dfps || y900AwaitingSnapshot))
+                    continue;
                 const output = outputs[name];
                 const currentMode = OutputModel.niriCurrentMode(output);
                 if (!currentMode)
