@@ -112,8 +112,8 @@ Column {
             readonly property var presets: root.y900Panel && root.isActive ? DisplayConfigState.y900LogicalSizes(root.outputData, root.outputName) : []
             readonly property int selected: presets.findIndex(o => Math.abs(o.scale - scaleRow.currentScale) < scaleRow.scaleTolerance)
             visible: presets.length > 0
-            text: root.chinese ? I18n.tr("等效桌面尺寸") : I18n.tr("Logical desktop size")
-            description: root.chinese ? I18n.tr("通过缩放调整桌面空间，内屏仍以原生分辨率显示。") : I18n.tr("Adjusts workspace scale while keeping the native panel resolution.")
+            text: root.chinese ? I18n.tr("桌面分辨率（缩放）") : I18n.tr("Desktop resolution (scaling)")
+            description: root.chinese ? I18n.tr("仅调整桌面缩放，渲染分辨率和内屏输出保持不变。") : I18n.tr("Changes desktop scaling only. Rendering and panel resolutions stay the same.")
             options: presets.map(o => o.width + " × " + o.height)
             currentValue: selected >= 0 ? options[selected] : I18n.tr("Custom")
             onValueChanged: value => {
