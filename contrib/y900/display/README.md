@@ -31,7 +31,15 @@ keep the original controls. External monitors retain their own VRR behavior.
 * On writes the existing `variable-refresh-rate` setting. Niri handles
   60 Hz at rest and 120 Hz during touch, scrolling or motion. The two fixed
   timings do not use hardware VRR. Existing on-demand settings remain visible
-  until the user chooses On or Off. On-demand alone does not enable DFPS.
+  until the user chooses On or Off. Profile matching treats on-demand as
+  DFPS off, including profiles with a stored VRR flag.
+* Automatic switching pauses while a second output is active. DMS keeps
+  the panel's fixed rate and switch unchanged and omits their temporary
+  commands. External monitor controls and layout edits stay available.
+  To change the panel rate or switch, first disable the external display
+  and apply. A profile that changes these settings while using or enabling
+  another display is rejected before sending commands. A connected but
+  disabled monitor alone does not prevent panel edits.
 * Off restores the fixed mode. Selecting a mode queues Off and the new rate
   together. Transitions to or from 30, 90 or 144 Hz may still flicker.
   After a fault, apply Off or select a fixed mode. If niri still reports a
@@ -59,6 +67,9 @@ keep the original controls. External monitors retain their own VRR behavior.
   an early rollback copy once. If the identified tablet still lacks a
   snapshot, Apply and profile creation request one and ask you to retry.
   A changed output set invalidates outstanding validation and reload callbacks.
+  After hotplug, DMS requests a fresh niri snapshot when its connector
+  names differ from WLR, even while the card is closed. Both lists must
+  agree before a panel transaction begins.
 
 ### Apply, confirm and recover
 

@@ -892,8 +892,11 @@ function configEntryMatchesLiveLayout(configEntry, outputs, displayNameMode, com
         const modeStr = mode ? mode.width + "x" + mode.height + "@" + (mode.refresh_rate / 1000).toFixed(3) : null;
         if (cfg.mode && modeStr !== cfg.mode)
             return false;
-        if (live.y900Dfps && typeof cfg.vrr === "boolean" && !cfg.niri?.vrrOnDemand && cfg.vrr !== live.vrr_enabled)
-            return false;
+        if (live.y900Dfps && (typeof cfg.vrr === "boolean" || cfg.niri?.vrrOnDemand)) {
+            const enabled = cfg.vrr === true && !cfg.niri?.vrrOnDemand;
+            if (enabled !== live.vrr_enabled)
+                return false;
+        }
         if ((cfg.position?.x ?? 0) !== (live.logical?.x ?? 0) || (cfg.position?.y ?? 0) !== (live.logical?.y ?? 0))
             return false;
         if (Math.abs((cfg.scale ?? 1.0) - (live.logical?.scale ?? 1.0)) > WLR_SCALE_STEP)
@@ -1533,14 +1536,34 @@ function y900Persist(tx, service, ops) {
     });
 }
 
-function y900Request(output, settings) {
+// WLR announces hotplug even when the settings card and its D-Bus watch are closed.
+function y900Topology(heads, reports) {
+    if (outputSetFingerprint(heads.map(head => head.name)) !== outputSetFingerprint(Object.keys(reports)))
+        return "waiting";
+    return heads.some(head => head.name !== "DSI-1" && head.enabled !== false) ? "multiple" : "single";
+}
+
+// Enabling an external monitor and changing the panel in parallel could
+// reach niri in either order. Keep the fixed rate stable for that entire apply.
+function y900EnablingExternal(data, outputs, liveName, settingsFor) {
+    return Object.keys(data).some(name => {
+        const connector = liveName(name, data[name]);
+        return connector !== "DSI-1" && outputs[connector]?.enabled === false
+            && !settingsFor(data[name], name).disabled;
+    });
+}
+
+function y900Request(output, settings, protectedPolicy) {
     if (!output || settings?.disabled)
         return null;
     const mode = output.modes?.[output.current_mode];
     if (mode?.width !== 3840 || mode.height !== 2560 || !Number.isInteger(mode.refresh_rate)
             || (output.configured_mode && output.configured_mode !== formatMode(mode)))
         return { invalid: true };
-    return { enabled: output.vrr_enabled === true && !settings?.vrrOnDemand, manual: mode.refresh_rate };
+    const enabled = output.vrr_enabled === true && !settings?.vrrOnDemand;
+    if (protectedPolicy && (enabled !== protectedPolicy.enabled || mode.refresh_rate !== protectedPolicy.manual_millihz))
+        return { invalid: true, multiple: true };
+    return { enabled, manual: mode.refresh_rate };
 }
 
 function y900Snapshot(text, connectors) {
@@ -1552,9 +1575,16 @@ function y900Snapshot(text, connectors) {
     return null;
 }
 
-function applyY900Commands(config, enabled, current, issue, done) {
+function applyY900Commands(config, enabled, current, issue, done, multiple) {
     if (!current())
         return done(false);
+    if (multiple) {
+        const layout = Object.assign({}, config);
+        delete layout.mode;
+        delete layout.vrr;
+        delete layout.vrrOnDemand;
+        return issue(layout, done);
+    }
     // The service normally sends mode before VRR. Keep that order for Off
     // but enter automatic mode before changing its fixed fallback.
     if (!config.vrr || enabled)

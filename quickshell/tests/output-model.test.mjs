@@ -501,9 +501,63 @@ test("a late IPC snapshot repairs rollback once and a same-rate profile must mat
     assert.equal(matches(live), true);
     cfg.vrr = false;
     assert.equal(matches(live), false);
+    cfg.vrr = true;
+    cfg.niri.vrrOnDemand = true;
+    assert.equal(matches(live), false);
+    live[y900.name].vrr_enabled = false;
+    assert.equal(matches(live), true);
     cfg.mode = "3840x2560@60.000";
     cfg.vrr = true;
     assert.equal(matches(raw), true);
+});
+
+test("hotplug waits for matching connector names in either order, including disabled heads", () => {
+    const panel = panelHead();
+    const dp = { name: "DP-1", enabled: true };
+    const internal = { [panel.name]: y900 };
+    const docked = { ...internal, [dp.name]: {} };
+    assert.equal(model.y900Topology([panel], internal), "single");
+    assert.equal(model.y900Topology([dp, panel], internal), "waiting");
+    assert.equal(model.y900Topology([panel], docked), "waiting");
+    assert.equal(model.y900Topology([dp, panel], docked), "multiple");
+    assert.equal(model.y900Topology([panel, { ...dp, name: "DP-2" }], docked), "waiting");
+    assert.equal(model.y900Topology([panel, { ...dp, enabled: false }], docked), "single");
+    const live = { [panel.name]: panel, [dp.name]: { ...dp, enabled: false } };
+    const enabling = disabled => model.y900EnablingExternal({ [panel.name]: panel, dock: dp }, live,
+        (key, output) => output.name, (output, key) => key === "dock" ? { disabled } : {});
+    assert.equal(enabling(true), false);
+    assert.equal(enabling(false), true);
+    assert.equal(enabling(undefined), true);
+});
+
+test("multiple active outputs protect the accepted rate and switch while allowing layout edits", () => {
+    const policy = { manual_millihz: 90000, enabled: true };
+    const panel = { ...y900, current_mode: 2, vrr_enabled: true };
+    assert.deepEqual(model.y900Request(panel, {}, policy), { manual: 90000, enabled: true });
+    for (const request of [
+        model.y900Request({ ...panel, current_mode: 0 }, {}, policy),
+        model.y900Request({ ...panel, vrr_enabled: false }, {}, policy),
+        model.y900Request(panel, { vrrOnDemand: true }, policy)
+    ]) {
+        assert.deepEqual(request, { invalid: true, multiple: true });
+        assert.deepEqual(runPanelRequest(request, []), { results: [false], commands: 0, reads: 0 });
+    }
+    assert.deepEqual(model.y900Request(panel, { vrrOnDemand: true }, { ...policy, enabled: false }),
+        { manual: 90000, enabled: false });
+    const commands = [];
+    const niri = serviceFunctions("NiriService", ["applyOutputConfig"], {
+        CompositorService: { isNiri: true }, log: { info() {} }, fetchOutputs() {},
+        Proc: { runCommand(name, args, done) { commands.push(args[2]); done("", 0); } }
+    });
+    const config = { mode: "3840x2560@90.000", vrr: true, scale: 2, position: { x: 0, y: 0 } };
+    context.applyY900Commands(config, true, () => true,
+        (value, done) => niri.applyOutputConfig(panel.name, value, done), ok => assert.equal(ok, true), true);
+    niri.applyOutputConfig("DP-1", { mode: "1920x1080@60.000", vrrOnDemand: true });
+    assert.equal(commands.length, 2);
+    assert.match(commands[0], /DSI-1.*position set 0 0.*scale 2/);
+    assert.doesNotMatch(commands[0], / mode | vrr /);
+    assert.match(commands[1], /DP-1.*mode 1920x1080@60.000.*vrr --on-demand on/);
+    assert.equal(config.vrr, true);
 });
 
 test("stale Y900 write callbacks stay invalid after unplug and replug, other outputs keep legacy behavior", () => {

@@ -35,6 +35,7 @@ Column {
     readonly property bool isActive: isConnected && !isDisabled && !isLeased
     readonly property bool y900Panel: DisplayConfigState.isY900Panel(outputName)
     readonly property bool y900Dfps: y900Panel && DisplayConfigState.y900Dfps !== null
+    readonly property bool y900Multiple: y900Dfps && DisplayConfigState.y900Multiple
     readonly property bool chinese: I18n.localeCandidates().includes("zh")
     readonly property bool vrrSupported: DisplayConfigState.outputs[outputName]?.vrr_supported ?? false
     readonly property bool hasColorControls: isActive && ICCService.outputNames.indexOf(outputName) !== -1
@@ -89,8 +90,11 @@ Column {
         SettingsDropdownRow {
             visible: root.isActive
             settingKey: "displayOutputMode"
+            enabled: !root.y900Multiple
             text: I18n.tr("Resolution & refresh")
             description: {
+                if (root.y900Multiple)
+                    return root.chinese ? I18n.tr("仅内屏启用时才能更改手动档位。") : I18n.tr("Change the fixed rate when only the built-in display is active.");
                 if (root.y900Dfps)
                     return root.chinese ? I18n.tr("这里显示手动档位。选档会关闭自动切换。") : I18n.tr("This shows the fixed rate. Selecting a mode turns off automatic switching.");
                 if (root.y900Panel && !root.vrrSupported && NiriService.outputs[root.outputName]?.vrr_supported === false)
@@ -287,9 +291,14 @@ Column {
             readonly property bool demandSelected: !!DisplayConfigState.getNiriSetting(root.outputData, root.outputName, "vrrOnDemand", false)
             readonly property bool faultAfterOff: root.y900Dfps && !!DisplayConfigState.y900Dfps?.fault && !DisplayConfigState.y900Dfps.enabled
             visible: root.isActive && (root.vrrSupported || root.y900Dfps) && CompositorService.isNiri
-            enabled: !faultAfterOff
+            enabled: !faultAfterOff && !root.y900Multiple
             description: {
                 if (root.y900Dfps) {
+                    if (root.y900Multiple) {
+                        if (DisplayConfigState.y900Dfps?.fault)
+                            return root.chinese ? I18n.tr("切档故障仍未解除。请先停用外接屏，再检查内屏档位。") : I18n.tr("The refresh fault persists. Disable external displays before checking the panel rate.");
+                        return root.chinese ? I18n.tr("多屏时暂停自动切档，保留原设置。") : I18n.tr("Automatic switching pauses while another display is active. Your setting is preserved.");
+                    }
                     if (faultAfterOff)
                         return root.chinese ? I18n.tr("已关闭自动切换，但故障仍未解除。请在上方手动选择其他固定档位。") : I18n.tr("Automatic switching is off. The fault persists. Select a different fixed rate above.");
                     if (DisplayConfigState.y900Dfps?.fault)

@@ -1112,13 +1112,19 @@ Singleton {
         for (const name in data) {
             if (getLiveNiriOutputName(name, data[name]) !== "DSI-1")
                 continue;
-            const request = OutputModel.y900Request(data[name], NiriService.outputSettingsFor(data[name], name, settings));
+            const policy = NiriService.outputs["DSI-1"].y900_dfps;
+            const protect = y900Multiple || OutputModel.y900EnablingExternal(data, outputs, getLiveNiriOutputName,
+                (output, key) => NiriService.outputSettingsFor(output, key, settings));
+            const request = OutputModel.y900Request(data[name], NiriService.outputSettingsFor(data[name], name, settings),
+                                                   protect ? policy : null);
             if (request) {
-                const connectors = outputSetFingerprint(Object.keys(NiriService.outputs));
+                const connectors = outputSetFingerprint(wlrOutputs.map(head => head.name));
                 const guard = y900WriteGuard();
-                const current = () => guard() && !!root.y900Dfps && connectors === outputSetFingerprint(Object.keys(NiriService.outputs));
+                const current = () => guard() && !!root.y900Dfps && !root.y900AwaitingSnapshot
+                    && connectors === outputSetFingerprint(Object.keys(NiriService.outputs))
+                    && (request.invalid || !root.y900Multiple || (policy.enabled === request.enabled && policy.manual_millihz === request.manual));
                 const content = NiriService.buildOutputsConfig(data, settings);
-                return { data, settings, request, connectors, current, content };
+                return { data, settings, request, connectors, current, content, protect };
             }
         }
         return null;
@@ -1137,7 +1143,7 @@ Singleton {
                 y900Deadline.expire = expire;
                 y900Deadline.start();
             },
-            apply: apply ? done => applyNiriLiveOutputsConfig(tx.data, tx.settings, done, current) : null,
+            apply: apply ? done => applyNiriLiveOutputsConfig(tx.data, tx.settings, done, current, tx.protect) : null,
             read: receive => {
                 Proc.runCommand("y900-verify-output", ["niri", "msg", "-j", "outputs"], (text, code) => {
                     receive(code === 0 ? OutputModel.y900Snapshot(text, tx.connectors) : null);
@@ -1268,7 +1274,7 @@ Singleton {
         return "";
     }
 
-    function applyNiriLiveOutputsConfig(outputsData, niriSettings, callback, current) {
+    function applyNiriLiveOutputsConfig(outputsData, niriSettings, callback, current, protectPanel) {
         const names = Object.keys(outputsData || {});
         let pending = 0;
         let failed = false;
@@ -1329,7 +1335,7 @@ Singleton {
             };
             if (current && liveName === "DSI-1") {
                 OutputModel.applyY900Commands(config, y900Dfps?.enabled, current,
-                    (command, done) => NiriService.applyOutputConfig(liveName, command, done), completed);
+                    (command, done) => NiriService.applyOutputConfig(liveName, command, done), completed, protectPanel || y900Multiple);
             } else {
                 NiriService.applyOutputConfig(liveName, config, completed);
             }
@@ -1467,7 +1473,13 @@ Singleton {
 
     readonly property var y900Dfps: RefreshRateService.y900Dfps
     property int outputSetRevision: 0
-    readonly property bool y900AwaitingSnapshot: !!outputs["DSI-1"] && RefreshRateService.y900AwaitingSnapshot
+    readonly property string y900Topology: y900Dfps ? OutputModel.y900Topology(wlrOutputs, NiriService.outputs) : ""
+    readonly property bool y900Multiple: y900Topology === "multiple"
+    readonly property bool y900AwaitingSnapshot: !!outputs["DSI-1"] && (RefreshRateService.y900AwaitingSnapshot || y900Topology === "waiting")
+    onY900TopologyChanged: {
+        if (y900Topology === "waiting")
+            NiriService.fetchOutputs();
+    }
     onY900AwaitingSnapshotChanged: {
         outputSetRevision++;
         if (!y900AwaitingSnapshot && y900Startup.running) {
@@ -1993,6 +2005,12 @@ Singleton {
             discardChanges();
         if (tx.written)
             return;
+        if (tx.request.multiple) {
+            ToastService.showError(I18n.tr("Display setup failed"), I18n.localeCandidates().includes("zh")
+                ? I18n.tr("切换内屏刷新率前，请先停用外接屏。")
+                : I18n.tr("Disable external displays before changing the panel refresh rate."), "", "display-config");
+            return;
+        }
         ToastService.showError(I18n.tr("Display setup failed"),
             I18n.localeCandidates().includes("zh")
                 ? I18n.tr("未能确认内屏刷新率。请检查当前档位和已保存的配置。")
@@ -2067,7 +2085,7 @@ Singleton {
                 applyNiriLiveOutputsConfig(tx.original, tx.originalSettings, ok => {
                     if (!ok && tx.topology())
                         NiriService.fetchOutputs();
-                }, tx.topology);
+                }, tx.topology, tx.protect);
             } else if (tx.current()) {
                 y900NotConfirmed(tx);
             }
