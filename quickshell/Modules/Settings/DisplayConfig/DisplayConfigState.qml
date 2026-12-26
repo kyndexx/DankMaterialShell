@@ -1302,8 +1302,32 @@ Singleton {
         outputs = updatedOutputs;
     }
 
+    FileView {
+        id: y900Board
+        path: "/etc/tb522fu/board"
+        preload: true
+        printErrors: false
+        property string boardId: ""
+        onLoaded: boardId = text().trim()
+        onLoadFailed: boardId = ""
+    }
+
+    function isY900Panel(outputName) {
+        if (!CompositorService.isNiri || outputName !== "DSI-1")
+            return false;
+        const head = wlrOutputs.find(o => o.name === outputName);
+        return OutputModel.isY900Panel(y900Board.boardId, CompositorService.compositor, head, NiriService.outputs[outputName]?.physical_size);
+    }
+
+    function y900LogicalSizes(output, name) {
+        const transform = getPendingValue(name, "transform") ?? output?.logical?.transform;
+        return OutputModel.y900LogicalSizes(output, getPendingValue(name, "mode"), transform);
+    }
+
     function getOutputDisplayName(output, outputName) {
-        return getOutputIdentifier(output, outputName);
+        // The friendly label must never become a saved profile or compositor identifier.
+        const original = getOutputIdentifier(output, outputName);
+        return isY900Panel(outputName) ? OutputModel.y900Label(output, original) : original;
     }
 
     function getNiriOutputIdentifier(output, outputName) {
@@ -1849,7 +1873,8 @@ Singleton {
     }
 
     function formatScaleOption(outputName, outputData, scale) {
-        return OutputModel.formatScaleOption(outputData, getPendingValue(outputName, "mode"), scale);
+        const rotated = isY900Panel(outputName) && OutputModel.isRotated(getPendingValue(outputName, "transform") ?? outputData?.logical?.transform);
+        return OutputModel.formatScaleOption(outputData, getPendingValue(outputName, "mode"), scale, rotated);
     }
 
     function getTransformLabel(transform) {

@@ -1291,12 +1291,13 @@ function logicalSizeForScale(outputData, pendingMode, scale) {
     };
 }
 
-function formatScaleOption(outputData, pendingMode, scale) {
+function formatScaleOption(outputData, pendingMode, scale, rotated = false) {
     const label = parseFloat(Number(scale).toFixed(3)) + "x";
     const size = logicalSizeForScale(outputData, pendingMode, scale);
     if (!size)
         return label;
-    return label + " · " + (size.exact ? "" : "~") + size.w + "x" + size.h;
+    const dimensions = rotated ? size.h + "x" + size.w : size.w + "x" + size.h;
+    return label + " · " + (size.exact ? "" : "~") + dimensions;
 }
 
 function modeForScalePresets(outputData, pendingMode) {
@@ -1421,4 +1422,44 @@ function batteryRefreshMode(output, currentMode, backend, target, tolerance) {
         return null;
 
     return bestMode;
+}
+
+function isY900Panel(board, compositor, head, mm) {
+    if (board !== "lenovo-tb522fu" || compositor !== "niri" || head?.name !== "DSI-1")
+        return false;
+    const width = head.physicalWidth || mm?.[0];
+    const height = head.physicalHeight || mm?.[1];
+    return width === 275 && height === 183 && !!head.modes?.some(m => m.width === 3840 && m.height === 2560);
+}
+
+function y900Label(output, original) {
+    const known = value => !!value && value !== "Unknown";
+    if (!output || known(output.serial))
+        return original;
+    if (!known(output.make) && !known(output.model))
+        return "Lenovo Y900 13 · DSI-1";
+    if (known(output.make) && known(output.model) && original.endsWith(" Unknown"))
+        return output.make + " " + output.model + " · DSI-1";
+    return original;
+}
+
+function y900LogicalSizes(output, mode, transform) {
+    const panel = modeForScalePresets(output, mode);
+    if (panel?.width !== 3840 || panel?.height !== 2560)
+        return [];
+    const rotated = isRotated(transform);
+    const choices = [];
+    for (const scale of scalePresetValues(output, mode, "niri")) {
+        if (scale < 1)
+            continue;
+        const size = logicalSizeForScale(output, mode, scale);
+        if (!size?.exact || size.w * 2 !== size.h * 3)
+            continue;
+        choices.push({
+            "width": rotated ? size.h : size.w,
+            "height": rotated ? size.w : size.h,
+            "scale": scale
+        });
+    }
+    return choices;
 }

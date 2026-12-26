@@ -377,3 +377,61 @@ test("hyprland hardwareDetails gate vrr and color modes like Hyprland does, and 
     const wlr = model.outputsFromWlr([{ name: "eDP-1", modes: [] }], { "eDP-1": { x: 0, y: 0, scale: 1.25, hardware: edp } });
     assert.deepEqual(plain(wlr["eDP-1"].hardware), plain(edp));
 });
+
+const y900 = {
+    name: "DSI-1",
+    make: "Unknown",
+    model: "Unknown",
+    serial: "Unknown",
+    modes: [120, 144, 90, 60, 30].map(rate => ({ width: 3840, height: 2560, refresh_rate: rate * 1000 })),
+    current_mode: 0,
+    logical: { scale: 2.5, transform: "Normal" }
+};
+
+test("the Y900 label is presentation-only and requires the internal panel", () => {
+    const original = clone(y900);
+    const match = (overrides = {}, mm = [275, 183], board = "lenovo-tb522fu", compositor = "niri") =>
+        model.isY900Panel(board, compositor, { ...y900, ...overrides }, mm);
+    assert.equal(match(), true);
+    assert.equal(match({ physicalWidth: 275, physicalHeight: 183 }, null), true);
+    assert.equal(match({ name: "DP-1" }), false);
+    assert.equal(match({ modes: [] }), false);
+    assert.equal(match({}, [275, 182]), false);
+    assert.equal(match({}, null), false);
+    assert.equal(match({}, [275, 183], "another-device"), false);
+    assert.equal(match({}, [275, 183], "lenovo-tb522fu", "hyprland"), false);
+    assert.equal(model.y900Label(y900, "Unknown Unknown Unknown"), "Lenovo Y900 13 · DSI-1");
+    const real = { ...y900, make: "Lenovo Group Limited", model: "Y900 13", serial: "" };
+    assert.equal(model.y900Label(real, "Lenovo Group Limited Y900 13 Unknown"), "Lenovo Group Limited Y900 13 · DSI-1");
+    assert.equal(model.y900Label({ ...real, serial: "present" }, "original"), "original");
+    assert.equal(model.profileIdentifier(y900, y900.name, "model", "niri"), "Unknown Unknown Unknown");
+    assert.deepEqual(y900, original);
+});
+
+test("Y900 logical desktop choices use only valid native-mode scales, including portrait", () => {
+    const before = clone(y900);
+    const options = model.y900LogicalSizes(y900, null, "Normal");
+    assert.deepEqual(options.map(o => o.width), [3840, 3600, 3072, 2880, 2400, 2304, 1920, 1800, 1536, 1440, 1200, 1152, 960]);
+    assert.equal(options.find(o => o.width === 1536).scale, 2.5);
+    const rotated = model.y900LogicalSizes(y900, null, "90");
+    for (const [i, o] of options.entries()) {
+        assert.equal(o.width * 2, o.height * 3);
+        assert.equal(o.scale, model.snapScaleToMode(y900, null, "niri", o.scale));
+        assert.equal(rotated[i].height, o.width);
+        assert.equal(rotated[i].width, o.height);
+        assert.equal(rotated[i].scale, o.scale);
+    }
+    assert.deepEqual(model.y900LogicalSizes({ ...y900, modes: [] }, null, "Normal"), []);
+    assert.deepEqual(y900, before);
+});
+
+test("Y900 scale labels match logical sizes across all panel orientations", () => {
+    for (const transform of ["Normal", "90", "180", "270", "Flipped", "Flipped90", "Flipped180", "Flipped270"]) {
+        const rotated = model.isRotated(transform);
+        const options = model.y900LogicalSizes(y900, null, transform);
+        assert.equal(options.length, 13);
+        for (const { width, height, scale } of options)
+            assert.ok(model.formatScaleOption(y900, null, scale, rotated).endsWith(" · " + width + "x" + height));
+    }
+    assert.equal(model.formatScaleOption(y900, null, 2.5), "2.5x · 1536x1024");
+});

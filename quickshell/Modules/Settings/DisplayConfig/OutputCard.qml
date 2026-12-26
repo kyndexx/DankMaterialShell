@@ -33,6 +33,8 @@ Column {
         return root.isConnected && DisplayConfigState.isNiriOutputLeased(root.outputData, root.outputName);
     }
     readonly property bool isActive: isConnected && !isDisabled && !isLeased
+    readonly property bool y900Panel: DisplayConfigState.isY900Panel(outputName)
+    readonly property bool chinese: I18n.localeCandidates().includes("zh")
     readonly property bool vrrSupported: DisplayConfigState.outputs[outputName]?.vrr_supported ?? false
     readonly property bool hasColorControls: isActive && ICCService.outputNames.indexOf(outputName) !== -1
 
@@ -46,7 +48,9 @@ Column {
         SettingsRow {
             iconName: root.isActive ? "desktop_windows" : "desktop_access_disabled"
             iconColor: root.isActive ? Theme.primary : Theme.surfaceVariantText
-            title: [root.outputData?.model, root.outputData?.make].filter(part => !!part).join(" - ") || root.outputName
+            title: root.y900Panel && [root.outputData?.model, root.outputData?.make].every(v => !v || v === "Unknown")
+                ? (root.chinese ? I18n.tr("内置屏幕（按机型识别）") : I18n.tr("Built-in display (identified by device model)"))
+                : [root.outputData?.model, root.outputData?.make].filter(part => !!part).join(" - ") || root.outputName
             subtitle: {
                 if (!root.isConnected)
                     return I18n.tr("Configuration will be preserved when this display reconnects");
@@ -99,6 +103,23 @@ Column {
                 const snapped = DisplayConfigState.snapScale(root.outputName, root.outputData, scaleRow.currentScale);
                 if (!isNaN(snapped) && Math.abs(snapped - scaleRow.currentScale) > scaleRow.scaleTolerance)
                     DisplayConfigState.setPendingChange(root.outputName, "scale", snapped);
+            }
+        }
+
+        SettingsDropdownRow {
+            id: logicalSizeRow
+
+            readonly property var presets: root.y900Panel && root.isActive ? DisplayConfigState.y900LogicalSizes(root.outputData, root.outputName) : []
+            readonly property int selected: presets.findIndex(o => Math.abs(o.scale - scaleRow.currentScale) < scaleRow.scaleTolerance)
+            visible: presets.length > 0
+            text: root.chinese ? I18n.tr("等效桌面尺寸") : I18n.tr("Logical desktop size")
+            description: root.chinese ? I18n.tr("通过缩放调整桌面空间，内屏仍以原生分辨率显示。") : I18n.tr("Adjusts workspace scale while keeping the native panel resolution.")
+            options: presets.map(o => o.width + " × " + o.height)
+            currentValue: selected >= 0 ? options[selected] : I18n.tr("Custom")
+            onValueChanged: value => {
+                const index = options.indexOf(value);
+                if (index >= 0 && index !== selected)
+                    DisplayConfigState.setPendingChange(root.outputName, "scale", presets[index].scale);
             }
         }
 
@@ -246,6 +267,9 @@ Column {
 
         SettingsDropdownRow {
             visible: root.isActive && root.vrrSupported && CompositorService.isNiri
+            description: root.y900Panel && NiriService.outputs[root.outputName]?.vrr_supported === false
+                ? (root.chinese ? I18n.tr("当前驱动只报告固定刷新率，打开此开关不代表可变刷新率生效。") : I18n.tr("The driver reports fixed rates only. This switch cannot confirm variable refresh."))
+                : ""
             text: I18n.tr("Variable refresh rate")
             options: [I18n.tr("Off"), I18n.tr("On"), I18n.tr("On-demand", "variable refresh rate option on niri")]
             currentValue: {
