@@ -31,6 +31,8 @@ Singleton {
         && OutputModel.y900AwaitingSnapshot(y900Board.boardId, CompositorService.compositor,
                                           WlrOutputService.outputs.find(o => o.name === "DSI-1"), NiriService.outputs["DSI-1"])
     onY900AwaitingSnapshotChanged: {
+        if (y900AwaitingSnapshot && NiriService.outputs["DSI-1"]?.current_mode === null)
+            NiriService.fetchOutputs();
         if (!y900AwaitingSnapshot && SettingsData.lowerDisplayRefreshRateOnBattery)
             requestSync("output-change");
     }

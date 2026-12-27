@@ -320,6 +320,8 @@ Singleton {
         if (enabledRawNames.includes("DSI-1") && waitForY900Snapshot())
             return;
         readMonitorsJson(data => {
+            if (enabledRawNames.includes("DSI-1") && waitForY900Snapshot())
+                return;
             const match = findConfigEntryById(data, profileId);
             if (!match) {
                 profileError(I18n.tr("Profile not found"));
@@ -361,7 +363,9 @@ Singleton {
     }
 
     function extractOutputNeutralConfig(outputName, outputData, niriSettings, hyprlandSettings) {
-        return OutputModel.outputNeutralConfig(outputName, outputData, niriSettings, hyprlandSettings, SettingsData.displayNameMode, CompositorService.compositor);
+        return OutputModel.outputNeutralConfig(outputName, outputData, niriSettings, hyprlandSettings,
+                                               SettingsData.displayNameMode, CompositorService.compositor,
+                                               outputData.enabled === false && isY900Panel(outputName));
     }
 
     function profileKeyMatchesOutput(outputId, output, name) {

@@ -714,7 +714,7 @@ function outputsFromWlr(wlrOutputs, liveMonitors, y900Dfps) {
     return map;
 }
 
-function outputNeutralConfig(outputName, outputData, niriSettings, hyprlandSettings, displayNameMode, compositor) {
+function outputNeutralConfig(outputName, outputData, niriSettings, hyprlandSettings, displayNameMode, compositor, y900Panel) {
     const modeData = (outputData.modes && outputData.current_mode !== undefined) ? outputData.modes[outputData.current_mode] : null;
     const modeStr = modeData ? modeData.width + "x" + modeData.height + "@" + (modeData.refresh_rate / 1000).toFixed(3) : null;
     const cfg = {
@@ -730,6 +730,9 @@ function outputNeutralConfig(outputName, outputData, niriSettings, hyprlandSetti
     };
     switch (compositor) {
     case "niri":
+        if (y900Panel && outputData.enabled === false && outputData.configured_mode
+                && outputData.modes?.some(m => formatMode(m) === outputData.configured_mode))
+            cfg.mode = outputData.configured_mode;
         cfg.niri = Object.assign({}, niriSettings?.[niriIdentifier(outputData, outputName, displayNameMode)] || {});
         if (cfg.niri.disabled) {
             delete cfg.niri.disabled;
@@ -1444,7 +1447,7 @@ function isY900Panel(board, compositor, head, mm) {
 }
 
 // WLR, the board file and niri's JSON snapshot can arrive in any order.
-// A successful legacy niri response without the extension is definitive.
+// Only an active legacy niri response can rule out the extension.
 function y900AwaitingSnapshot(board, compositor, head, niri) {
     if (compositor !== "niri" || (board !== null && board !== "lenovo-tb522fu"))
         return false;
@@ -1452,6 +1455,9 @@ function y900AwaitingSnapshot(board, compositor, head, niri) {
         return niri?.name === "DSI-1" && !!niri.y900_dfps;
     if (head.name !== "DSI-1" || head.enabled === false)
         return false;
+    // A disabled surface has no policy in IPC, even on a DFPS compositor.
+    if (niri?.name === head.name && niri.current_mode === null)
+        return !!head.modes?.some(m => m.width === 3840 && m.height === 2560);
     // A partial mode list can expose scanout before WLR advertises the
     // saved fallback. Do not let a profile or battery sync adopt scanout.
     if (niri?.name === head.name)

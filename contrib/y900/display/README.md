@@ -75,6 +75,12 @@ keep the original controls. External monitors retain their own VRR behavior.
   After hotplug, DMS requests a fresh niri snapshot when its connector
   names differ from WLR, even while the card is closed. Both lists must
   agree before a panel transaction begins.
+* After re-enabling the panel, WLR may report scanout while niri still
+  reports a disabled output (`current_mode: null`). DMS requests a fresh
+  snapshot and holds profile and battery changes for that panel. A live
+  legacy niri snapshot still uses the normal controls. While the panel
+  is disabled, profile capture preserves its saved KDL mode if it remains
+  in the advertised mode list.
 
 ### Apply, confirm and recover
 
@@ -104,6 +110,9 @@ These checks cannot establish flicker, physical timing or power savings.
 
 Before release, test both event arrival orders, apply and revert each fixed
 mode, leave an edit pending across several transitions and change only scale.
+With a second display active, disable the panel, capture a profile and
+check its fixed mode. Re-enable the panel and check that neither a stale
+disabled snapshot nor the first WLR scanout replaces the saved choice.
 Verify the manual rate in the profile and KDL, check a second monitor, and
 test the fault message. Verify scanout and flicker independently on hardware.
 

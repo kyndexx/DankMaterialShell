@@ -490,6 +490,33 @@ test("startup holds only an unresolved Y900 snapshot regardless of WLR or IPC ar
     assert.equal(waiting(board, { ...head, enabled: false }, null), false);
 });
 
+test("re-enabled WLR panel waits for niri to leave the disabled state before saving scanout", () => {
+    const board = "lenovo-tb522fu";
+    const head = panelHead(60000);
+    const disabled = { ...y900, current_mode: null, physical_size: [275, 183] };
+    const waiting = (wlr, ipc) => model.y900AwaitingSnapshot(board, "niri", wlr, ipc);
+    assert.equal(waiting({ ...head, enabled: false }, disabled), false);
+    assert.equal(waiting(head, disabled), true);
+    assert.equal(waiting(head, { ...disabled, physical_size: null }), true);
+    assert.equal(waiting(head, { ...disabled, current_mode: 0 }), false);
+    const active = { ...disabled, current_mode: 3, y900_dfps: { enabled: true, manual_millihz: 90000 } };
+    assert.equal(waiting(head, active), false);
+    assert.equal(waiting({ ...head, name: "DP-1" }, disabled), false);
+});
+
+test("disabled panel profile uses the advertised saved mode without changing other outputs", () => {
+    const panel = { ...y900, enabled: false, current_mode: -1, configured_mode: "3840x2560@90.000" };
+    const saved = { "DSI-1": { disabled: true, vrrOnDemand: true } };
+    const profile = (output, managed) => model.outputNeutralConfig(output.name, output, saved, {}, "name", "niri", managed);
+    const cfg = profile(panel, true);
+    assert.equal(cfg.mode, panel.configured_mode);
+    assert.ok(cfg.disabled && cfg.niri.vrrOnDemand);
+    assert.equal(profile({ ...panel, configured_mode: "3840x2560@91.000" }, true).mode, null);
+    assert.equal(profile({ ...panel, enabled: true, current_mode: 0 }, true).mode, "3840x2560@120.000");
+    assert.equal(profile({ ...panel, name: "DP-1" }, false).mode, null);
+    assert.equal(profile(panel, false).mode, null);
+});
+
 test("a late IPC snapshot repairs rollback once and a same-rate profile must match the DFPS switch", () => {
     const head = panelHead(60000);
     const raw = model.outputsFromWlr([head], {});
