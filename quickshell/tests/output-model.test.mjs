@@ -472,13 +472,17 @@ test("DFPS requires explicit capability and a matching enabled panel with both r
 test("startup holds only an unresolved Y900 snapshot regardless of WLR or IPC arrival order", () => {
     const board = "lenovo-tb522fu";
     const head = panelHead(60000);
-    const report = { ...y900, y900_dfps: { enabled: true, manual_millihz: 144000 } };
+    const report = { ...y900, physical_size: [275, 183], y900_dfps: { enabled: true, manual_millihz: 144000 } };
     const waiting = (marker, wlr, ipc) => model.y900AwaitingSnapshot(marker, "niri", wlr, ipc);
     assert.equal(waiting(null, head, null), true);
     assert.equal(waiting(board, head, null), true);
     assert.equal(waiting(null, head, report), true);
     assert.equal(waiting(board, null, report), true);
     assert.equal(waiting(board, head, report), false);
+    assert.equal(waiting(board, { ...head, modes: [] }, report), true);
+    assert.equal(waiting(board, { ...head, modes: head.modes.filter(m => m.refresh !== 144000) }, report), true);
+    assert.equal(waiting(board, head, { ...report, y900_dfps: { enabled: true } }), true);
+    assert.equal(waiting(board, head, { ...report, physical_size: null }), true);
     assert.equal(waiting(board, head, y900), false);
     assert.equal(waiting(null, head, y900), false);
     assert.equal(waiting("", head, null), false);

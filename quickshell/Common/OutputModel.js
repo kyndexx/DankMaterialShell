@@ -1450,12 +1450,13 @@ function y900AwaitingSnapshot(board, compositor, head, niri) {
         return false;
     if (!head)
         return niri?.name === "DSI-1" && !!niri.y900_dfps;
-    if (head.name !== "DSI-1" || head.enabled === false
-            || !head.modes?.some(m => m.width === 3840 && m.height === 2560))
+    if (head.name !== "DSI-1" || head.enabled === false)
         return false;
-    if (niri?.name !== head.name)
-        return true;
-    return board === null && !!niri.y900_dfps;
+    // A partial mode list can expose scanout before WLR advertises the
+    // saved fallback. Do not let a profile or battery sync adopt scanout.
+    if (niri?.name === head.name)
+        return niri.y900_dfps !== undefined && !y900DfpsState(board, compositor, head, niri);
+    return !!head.modes?.some(m => m.width === 3840 && m.height === 2560);
 }
 
 // A rollback snapshot captured before the first niri reply still contains

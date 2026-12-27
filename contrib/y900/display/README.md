@@ -62,7 +62,10 @@ keep the original controls. External monitors retain their own VRR behavior.
   No helper stays running.
 * On startup, automatic profile selection waits for board identification
   and the niri snapshot when necessary. A legacy response without the
-  extension uses the original profile logic. A timeout skips the automatic
+  extension uses the original profile logic. If the extension is present
+  but the manual mode, panel dimensions or mode list cannot yet be matched,
+  wait for a coherent snapshot. Battery sync also skips this panel during
+  the wait. A timeout skips the automatic
   write instead of saving a temporary scanout rate. A late snapshot repairs
   an early rollback copy once. If the identified tablet still lacks a
   snapshot, Apply and profile creation request one and ask you to retry.
