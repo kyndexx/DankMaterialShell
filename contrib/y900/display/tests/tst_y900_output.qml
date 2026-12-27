@@ -95,6 +95,76 @@ TestCase {
         compare(results[0], data.expected);
     }
 
+    function test_render_lock_preserves_scale_and_releases_on_native() {
+        const fixed = {current_mode: 0, modes: [{width: 3840, height: 2560, refresh_rate: 120000}],
+                       logical: {scale: 2.5}, vrr_enabled: false};
+        for (const render of [{half: true}, {pending: true}]) {
+            verify(Model.y900RenderLocksTiming(render));
+            compare(Model.y900Request(fixed, {}, null, render).manual, 120000);
+            for (const settings of [{disabled: true}, {vrrOnDemand: true}, {colorLut: "profile.cube"}])
+                verify(Model.y900Request(fixed, settings, null, render).invalid);
+            fixed.vrr_enabled = true;
+            verify(Model.y900Request(fixed, {}, null, render).render);
+            fixed.vrr_enabled = false;
+            fixed.modes[0].refresh_rate = 60000;
+            verify(Model.y900Request(fixed, {}, null, render).invalid);
+            fixed.modes[0].refresh_rate = 120000;
+            compare(fixed.logical.scale, 2.5);
+        }
+        for (const render of [null, {half: false, pending: false, fault: true}]) {
+            verify(!Model.y900RenderLocksTiming(render));
+            fixed.vrr_enabled = true;
+            verify(Model.y900Request(fixed, {}, null, render).enabled);
+        }
+    }
+
+    function test_render_request_data() {
+        return ["half", "native", "legacy", "denied", "timeout", "fault"].map(tag => ({tag: tag, scenario: tag}));
+    }
+
+    function test_render_request(data) {
+        let receive, retry, expire, ack;
+        const commands = [];
+        const results = [];
+        const enter = data.scenario !== "native";
+        Model.changeY900Render(enter, {
+            current: () => true,
+            timeout: callback => { expire = callback; },
+            issue: (args, callback) => { commands.push(args.join(" ")); ack = callback; },
+            read: callback => { receive = callback; },
+            defer: callback => { retry = callback; },
+            done: ok => results.push(ok)
+        });
+        const report = {name: connector};
+        if (data.scenario === "legacy") {
+            receive(report);
+            compare(commands.length, 0);
+        } else {
+            const state = {half: !enter, pending: false, available: enter, fault: !enter};
+            report.y900_render = state;
+            receive(report);
+            compare(commands[0], "niri msg output DSI-1 render-resolution " + (enter ? "1920x1280" : "3840x2560"));
+            ack(data.scenario !== "denied");
+            if (data.scenario !== "denied") {
+                state.pending = true;
+                state.available = false;
+                receive(report);
+                compare(results.length, 0);
+                retry();
+                if (data.scenario === "timeout")
+                    expire();
+                state.pending = false;
+                state.half = enter;
+                state.fault = !enter || data.scenario === "fault";
+                receive(report);
+            }
+            compare(commands.length, 1);
+        }
+        expire();
+        compare(results.length, 1);
+        compare(results[0], data.scenario === "half" || data.scenario === "native");
+    }
+
     function test_async_callback_released_on_close() {
         let reply;
         let removed = "";

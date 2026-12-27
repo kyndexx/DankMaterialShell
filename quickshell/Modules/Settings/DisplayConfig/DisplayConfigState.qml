@@ -1120,7 +1120,7 @@ Singleton {
             const protect = y900Multiple || OutputModel.y900EnablingExternal(data, outputs, getLiveNiriOutputName,
                 (output, key) => NiriService.outputSettingsFor(output, key, settings));
             const request = OutputModel.y900Request(data[name], NiriService.outputSettingsFor(data[name], name, settings),
-                                                   protect ? policy : null);
+                                                   protect ? policy : null, y900Render);
             if (request) {
                 const connectors = outputSetFingerprint(wlrOutputs.map(head => head.name));
                 const guard = y900WriteGuard();
@@ -1146,6 +1146,10 @@ Singleton {
     }
 
     readonly property var y900Render: isY900Panel("DSI-1") ? OutputModel.y900RenderState(NiriService.outputs["DSI-1"]) : null
+    readonly property bool y900TimingLocked: OutputModel.y900RenderLocksTiming(y900Render)
+    readonly property string y900RestoreHint: I18n.localeCandidates().includes("zh")
+        ? I18n.tr("请先将渲染分辨率恢复为原生 3840 × 2560。")
+        : I18n.tr("Restore native 3840 × 2560 rendering first.")
     readonly property bool y900CanRender: !!y900Render && !y900Render.pending && !y900Busy && !validatingConfig && !y900Preview
         && (y900Render.half || (y900Render.available && !y900Render.fault && !hasPendingChanges && !y900Multiple && !y900AwaitingSnapshot))
 
@@ -2034,6 +2038,10 @@ Singleton {
             discardChanges();
         if (tx.written)
             return;
+        if (tx.request.render) {
+            ToastService.showError(I18n.tr("Display setup failed"), y900RestoreHint, "", "display-config");
+            return;
+        }
         if (tx.request.multiple) {
             ToastService.showError(I18n.tr("Display setup failed"), I18n.localeCandidates().includes("zh")
                 ? I18n.tr("切换内屏刷新率前，请先停用外接屏。")

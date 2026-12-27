@@ -125,11 +125,13 @@ the 13 workspace presets. Use the matching niri CLI in DMS because a legacy
 CLI can discard new IPC fields while serializing `msg -j outputs`.
 
 Start with the internal panel alone, SDR, 3840 × 2560 at a fixed 120 Hz.
-Turn variable refresh off and apply those settings first. Choose
+Turn variable refresh and panel color calibration off and apply those settings first. Choose
 **节能 1920 × 1280** for hardware enlargement to native scanout or
 **原生 3840 × 2560** to restore full rendering. The choice takes effect
 immediately. Apply, Cancel and profiles do not save or undo it. A new
-login starts native. Power savings depend on the application.
+login starts native. Power savings depend on the application. Restore
+native rendering before changing the panel rate, enabling automatic
+switching or applying a color LUT. Workspace scaling stays independent.
 
 The four boolean fields are `half`, `available`, `pending` and `fault`.
 The row follows `half`. A fresh preflight must allow entry, with no pending

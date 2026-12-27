@@ -36,6 +36,7 @@ Column {
     readonly property bool y900Panel: DisplayConfigState.isY900Panel(outputName)
     readonly property bool y900Dfps: y900Panel && DisplayConfigState.y900Dfps !== null
     readonly property bool y900Multiple: y900Dfps && DisplayConfigState.y900Multiple
+    readonly property bool y900TimingLocked: y900Panel && DisplayConfigState.y900TimingLocked
     readonly property bool chinese: I18n.localeCandidates().includes("zh")
     readonly property bool vrrSupported: DisplayConfigState.outputs[outputName]?.vrr_supported ?? false
     readonly property bool hasColorControls: isActive && ICCService.outputNames.indexOf(outputName) !== -1
@@ -90,9 +91,11 @@ Column {
         SettingsDropdownRow {
             visible: root.isActive
             settingKey: "displayOutputMode"
-            enabled: !root.y900Multiple
+            enabled: !root.y900Multiple && !root.y900TimingLocked
             text: I18n.tr("Resolution & refresh")
             description: {
+                if (root.y900TimingLocked)
+                    return DisplayConfigState.y900RestoreHint;
                 if (root.y900Multiple)
                     return root.chinese ? I18n.tr("仅内屏启用时才能更改手动档位。") : I18n.tr("Change the fixed rate when only the built-in display is active.");
                 if (root.y900Dfps)
@@ -149,7 +152,7 @@ Column {
                 if (DisplayConfigState.validatingConfig || DisplayConfigState.y900Preview || (!renderState.half && DisplayConfigState.hasPendingChanges))
                     return root.chinese ? I18n.tr("请先完成其他显示设置的应用或取消操作。") : I18n.tr("Finish applying or cancel other display changes first.");
                 if (!enabled)
-                    return root.chinese ? I18n.tr("请仅启用内屏，关闭 HDR 和可变刷新率，选择 3840 × 2560、120 Hz 并应用。") : I18n.tr("Use only the built-in display. Turn off HDR and variable refresh, select 3840 × 2560 at 120 Hz and apply.");
+                    return root.chinese ? I18n.tr("请仅启用内屏，关闭 HDR、校色和可变刷新率，选择 3840 × 2560、120 Hz 并应用。") : I18n.tr("Use only the built-in display. Turn off HDR, color calibration and variable refresh, select 3840 × 2560 at 120 Hz and apply.");
                 return root.chinese ? I18n.tr("立即生效，仅限本次登录。节能模式由硬件放大至原生尺寸，实际省电效果因应用而异。") : I18n.tr("Takes effect immediately for this login only. Hardware upscales to native size. Power savings vary by app.");
             }
             options: rendering ? (root.chinese ? [I18n.tr("原生 3840 × 2560"), I18n.tr("节能 1920 × 1280")]
@@ -313,8 +316,10 @@ Column {
             readonly property bool demandSelected: !!DisplayConfigState.getNiriSetting(root.outputData, root.outputName, "vrrOnDemand", false)
             readonly property bool faultAfterOff: root.y900Dfps && !!DisplayConfigState.y900Dfps?.fault && !DisplayConfigState.y900Dfps.enabled
             visible: root.isActive && (root.vrrSupported || root.y900Dfps) && CompositorService.isNiri
-            enabled: !faultAfterOff && !root.y900Multiple
+            enabled: !faultAfterOff && !root.y900Multiple && !root.y900TimingLocked
             description: {
+                if (root.y900TimingLocked)
+                    return DisplayConfigState.y900RestoreHint;
                 if (root.y900Dfps) {
                     if (root.y900Multiple) {
                         if (DisplayConfigState.y900Dfps?.fault)

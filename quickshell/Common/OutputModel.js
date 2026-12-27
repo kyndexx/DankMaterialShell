@@ -1560,10 +1560,19 @@ function y900EnablingExternal(data, outputs, liveName, settingsFor) {
     });
 }
 
-function y900Request(output, settings, protectedPolicy) {
-    if (!output || settings?.disabled)
+function y900RenderLocksTiming(render) {
+    return render?.half === true || render?.pending === true;
+}
+
+function y900Request(output, settings, protectedPolicy, render) {
+    if (!output)
         return null;
     const mode = output.modes?.[output.current_mode];
+    if (y900RenderLocksTiming(render) && (settings?.disabled || settings?.colorLut || settings?.vrrOnDemand
+            || output.vrr_enabled || mode?.refresh_rate !== 120000))
+        return { invalid: true, render: true };
+    if (settings?.disabled)
+        return null;
     if (mode?.width !== 3840 || mode.height !== 2560 || !Number.isInteger(mode.refresh_rate)
             || (output.configured_mode && output.configured_mode !== formatMode(mode)))
         return { invalid: true };
