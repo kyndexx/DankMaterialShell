@@ -1014,6 +1014,32 @@ test("Y900 aborts stale writes and distinguishes failed readback after the file 
     }
 });
 
+test("single-panel DFPS events do not wake battery sync or replace queued power changes", () => {
+    let starts = 0;
+    const service = serviceFunctions("RefreshRateService", ["requestSync"], {
+        y900Dfps: { enabled: true }, _pendingReason: "",
+        NiriService: { outputs: { "DSI-1": y900 } },
+        WlrOutputService: { outputs: [panelHead()] },
+        syncDebounce: { restart() { starts++; } }
+    });
+    service.requestSync("power-change");
+    for (const rate of [60000, 120000, 60000, 120000]) {
+        service.WlrOutputService.outputs = [panelHead(rate)];
+        service.requestSync("output-change");
+    }
+    assert.equal(starts, 1);
+    assert.equal(service._pendingReason, "power-change");
+    service.WlrOutputService.outputs.push({ name: "DP-1" });
+    service.requestSync("output-change");
+    service.WlrOutputService.outputs.pop();
+    service.NiriService.outputs["DP-1"] = {};
+    service.requestSync("output-change");
+    delete service.NiriService.outputs["DP-1"];
+    service.y900Dfps = null;
+    service.requestSync("output-change");
+    assert.equal(starts, 4);
+});
+
 test("battery and AC reconciliation skip DFPS and its fixed fallback without skipping external monitors", () => {
     const applied = [];
     const stored = [];

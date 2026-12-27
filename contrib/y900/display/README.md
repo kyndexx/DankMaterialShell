@@ -65,7 +65,9 @@ keep the original controls. External monitors retain their own VRR behavior.
   extension uses the original profile logic. If the extension is present
   but the manual mode, panel dimensions or mode list cannot yet be matched,
   wait for a coherent snapshot. Battery sync also skips this panel during
-  the wait. A timeout skips the automatic
+  the wait. Once both WLR and niri list only the managed panel, display
+  events no longer restart the battery sync timer. Power and profile
+  events still run. A timeout skips the automatic
   write instead of saving a temporary scanout rate. A late snapshot repairs
   an early rollback copy once. If the identified tablet still lacks a
   snapshot, Apply and profile creation request one and ask you to retry.

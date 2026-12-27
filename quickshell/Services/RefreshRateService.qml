@@ -178,6 +178,12 @@ Singleton {
     }
 
     function requestSync(reason) {
+        // Both power paths skip the managed panel. Keep a queued power or
+        // profile change intact when only its scanout changes.
+        if (reason === "output-change" && y900Dfps
+                && WlrOutputService.outputs.length === 1 && WlrOutputService.outputs[0].name === "DSI-1"
+                && NiriService.outputs["DSI-1"] && Object.keys(NiriService.outputs).length === 1)
+            return;
         _pendingReason = reason || _pendingReason;
         syncDebounce.restart();
     }
