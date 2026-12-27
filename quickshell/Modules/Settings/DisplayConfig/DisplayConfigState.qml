@@ -1139,18 +1139,44 @@ Singleton {
             callback(false);
             return;
         }
+        const ops = y900Checks(tx.connectors, () => tx.current() && !!root.y900Dfps, callback);
+        if (apply)
+            ops.apply = done => applyNiriLiveOutputsConfig(tx.data, tx.settings, done, ops.current, tx.protect, tx.previousEnabled);
+        OutputModel.verifyY900(tx.request, ops);
+    }
+
+    readonly property var y900Render: isY900Panel("DSI-1") ? OutputModel.y900RenderState(NiriService.outputs["DSI-1"]) : null
+    readonly property bool y900CanRender: !!y900Render && !y900Render.pending && !y900Busy && !validatingConfig && !y900Preview
+        && (y900Render.half || (y900Render.available && !y900Render.fault && !hasPendingChanges && !y900Multiple && !y900AwaitingSnapshot))
+
+    function setY900Render(half) {
+        if (!y900CanRender || y900Render.half === half)
+            return;
+        const revision = outputSetRevision;
+        const connectors = outputSetFingerprint(wlrOutputs.map(head => head.name));
+        const current = () => revision === root.outputSetRevision && !!root.y900Render
+            && (!half || (!root.y900Multiple && !root.y900AwaitingSnapshot));
+        const ops = y900Checks(connectors, current, ok => {
+            if (!ok)
+                ToastService.showError(I18n.tr("Display setup failed"), I18n.localeCandidates().includes("zh")
+                    ? I18n.tr("未能确认渲染分辨率。请检查内屏当前状态。")
+                    : I18n.tr("Could not confirm rendering resolution. Check the built-in display."), "", "display-config");
+        });
+        ops.issue = (args, done) => Proc.runCommand("y900-render-resolution", args, (_, code) => done(code === 0));
+        OutputModel.changeY900Render(half, ops);
+    }
+
+    function y900Checks(connectors, current, callback) {
         let active = true;
-        const current = () => active && tx.current() && !!root.y900Dfps;
-        OutputModel.verifyY900(tx.request, {
-            current,
+        return {
+            current: () => active && current(),
             timeout: expire => {
                 y900Deadline.expire = expire;
                 y900Deadline.start();
             },
-            apply: apply ? done => applyNiriLiveOutputsConfig(tx.data, tx.settings, done, current, tx.protect, tx.previousEnabled) : null,
             read: receive => {
                 Proc.runCommand("y900-verify-output", ["niri", "msg", "-j", "outputs"], (text, code) => {
-                    receive(code === 0 ? OutputModel.y900Snapshot(text, tx.connectors) : null);
+                    receive(code === 0 ? OutputModel.y900Snapshot(text, connectors) : null);
                 });
             },
             defer: read => {
@@ -1166,7 +1192,7 @@ Singleton {
                 NiriService.fetchOutputs();
                 callback(ok);
             }
-        });
+        };
     }
 
     function persistY900(tx, callback) {

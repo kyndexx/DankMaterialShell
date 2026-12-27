@@ -116,12 +116,35 @@ disabled snapshot nor the first WLR scanout replaces the saved choice.
 Verify the manual rate in the profile and KDL, check a second monitor, and
 test the fault message. Verify scanout and flicker independently on hardware.
 
-## Rendering resolution after hardware validation
+## Rendering resolution for the current login
 
-Once real compositor rendering and DPU enlargement work, replace the scaling
-preset row with “渲染分辨率” (Rendering resolution). Offer 3840 × 2560 by
-default and 1920 × 1280 on request. Keep the separate scale row and native
-panel mode. Verify return to full rendering before enabling this selector.
+On the identified panel, a niri output with `y900_render` replaces the
+scaling presets with **渲染分辨率** (Rendering resolution). The separate
+scale row stays available. An older snapshot without the extension retains
+the 13 workspace presets. Use the matching niri CLI in DMS because a legacy
+CLI can discard new IPC fields while serializing `msg -j outputs`.
+
+Start with the internal panel alone, SDR, 3840 × 2560 at a fixed 120 Hz.
+Turn variable refresh off and apply those settings first. Choose
+**节能 1920 × 1280** for hardware enlargement to native scanout or
+**原生 3840 × 2560** to restore full rendering. The choice takes effect
+immediately. Apply, Cancel and profiles do not save or undo it. A new
+login starts native. Power savings depend on the application.
+
+The four boolean fields are `half`, `available`, `pending` and `fault`.
+The row follows `half`. A fresh preflight must allow entry, with no pending
+request or fault. Native restoration remains possible when availability
+is lost or a fault is latched. DMS sends at most one
+`niri msg output DSI-1 render-resolution 1920x1280` or the corresponding
+`3840x2560` request. It waits for up to six readbacks within a shared
+three-second deadline. A timeout leaves the actual result uncertain.
+Check the live output again before retrying. The existing display signal
+refreshes the card when niri restores native rendering automatically.
+
+On hardware, check both directions, unchanged saved settings and logical
+scale, touch and cursor mapping, rotation, continuous apps, incompatible
+mode changes, external output hotplug and native rendering on next login.
+The offline tests simulate IPC only.
 
 ## Check and stage
 

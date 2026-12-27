@@ -1663,6 +1663,51 @@ function y900Revert(preview, restore, verify, done) {
     });
 }
 
+function y900RenderState(report) {
+    const state = report?.y900_render;
+    return report?.name === "DSI-1" && state
+        && ["half", "pending", "fault", "available"].every(key => typeof state[key] === "boolean")
+        ? state : null;
+}
+
+// A session-only request must never pass through the profile or KDL writers.
+// Recheck the live panel before issuing one command. Retry only the readback.
+function changeY900Render(half, ops) {
+    let finished = false;
+    let sent = false;
+    let remaining = 6;
+    function finish(ok) {
+        if (finished)
+            return;
+        finished = true;
+        ops.done(ok && ops.current());
+    }
+    function read() {
+        if (finished || !ops.current())
+            return finish(false);
+        ops.read(report => {
+            const state = y900RenderState(report);
+            if (finished || !ops.current() || !state || (half && state.fault))
+                return finish(false);
+            if (!state.pending && state.half === half)
+                return finish(true);
+            if (!sent) {
+                if (state.pending || (half && !state.available))
+                    return finish(false);
+                sent = true;
+                const size = half ? "1920x1280" : "3840x2560";
+                return ops.issue(["niri", "msg", "output", "DSI-1", "render-resolution", size],
+                                 ok => ok ? read() : finish(false));
+            }
+            if (--remaining === 0)
+                return finish(false);
+            ops.defer(read);
+        });
+    }
+    ops.timeout(() => finish(false));
+    read();
+}
+
 function y900DfpsState(board, compositor, head, niri) {
     const policy = niri?.y900_dfps;
     if (!policy || typeof policy.enabled !== "boolean" || !Number.isInteger(policy.manual_millihz)

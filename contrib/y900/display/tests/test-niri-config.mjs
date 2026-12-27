@@ -36,7 +36,7 @@ assert.equal(model.formatMode(external.modes[0]), "1920x1080@59.940");
 assert.equal(external.vrr_on_demand, true);
 assert.equal(external.logical.x, 1536);
 
-function generate(manual, enabled, scanout, dual = false, onDemand = false) {
+function generate(manual, enabled, scanout, dual = false, onDemand = false, half = false) {
     const head = {
         name: "DSI-1", modes, currentMode: modes[rates.indexOf(scanout)], scale: 2.5,
         transform: 0, adaptiveSyncSupported: false, adaptiveSync: 0
@@ -45,6 +45,10 @@ function generate(manual, enabled, scanout, dual = false, onDemand = false) {
         name: head.name, physical_size: [275, 183], current_mode: head.currentMode.id,
         y900_dfps: { enabled, manual_millihz: manual * 1000, fault: false, pending: false }
     };
+    if (half) {
+        report.y900_render = {half: true, available: false, pending: false, fault: false};
+        assert.equal(model.y900RenderState(report).half, true);
+    }
     const state = model.y900DfpsState("lenovo-tb522fu", "niri", head, report);
     assert.ok(state);
     const heads = dual ? [dp, head] : [head];
@@ -72,6 +76,7 @@ function generate(manual, enabled, scanout, dual = false, onDemand = false) {
     for (const [name, output] of Object.entries(live))
         outputs[name] = model.outputNeutralConfig(name, output, settings, {}, "name", "niri");
     const profile = JSON.parse(JSON.stringify({ outputs }));
+    assert.doesNotMatch(JSON.stringify(profile), /y900_render|render-resolution|1920x1280/);
     assert.equal(profile.outputs[head.name].mode, expectedMode);
     assert.equal(profile.outputs[head.name].vrr, enabled);
     const raw = model.outputsFromWlr(heads, {}, null);
@@ -90,6 +95,7 @@ for (const manual of rates) {
     samples.set("fixed-" + manual + ".kdl", fixed);
     samples.set("auto-" + manual + ".kdl", automatic);
 }
+assert.equal(generate(120, false, 120, false, false, true), samples.get("fixed-120.kdl"));
 samples.set("dual-fixed.kdl", generate(90, false, 90, true));
 samples.set("dual-auto.kdl", generate(90, true, 120, true));
 samples.set("panel-on-demand.kdl", generate(90, false, 90, false, true));

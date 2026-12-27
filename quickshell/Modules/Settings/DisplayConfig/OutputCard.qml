@@ -130,16 +130,38 @@ Column {
         SettingsDropdownRow {
             id: logicalSizeRow
 
-            readonly property var presets: root.y900Panel && root.isActive ? DisplayConfigState.y900LogicalSizes(root.outputData, root.outputName) : []
-            readonly property int selected: presets.findIndex(o => Math.abs(o.scale - scaleRow.currentScale) < scaleRow.scaleTolerance)
-            visible: presets.length > 0
-            text: root.chinese ? I18n.tr("桌面分辨率（缩放）") : I18n.tr("Desktop resolution (scaling)")
-            description: root.chinese ? I18n.tr("仅调整桌面缩放，渲染分辨率和内屏输出保持不变。") : I18n.tr("Changes desktop scaling only. Rendering and panel resolutions stay the same.")
-            options: presets.map(o => o.width + " × " + o.height)
+            readonly property bool rendering: root.y900Panel && NiriService.outputs[root.outputName]?.y900_render != null
+            readonly property var renderState: DisplayConfigState.y900Render
+            readonly property var presets: root.y900Panel && root.isActive && !rendering ? DisplayConfigState.y900LogicalSizes(root.outputData, root.outputName) : []
+            readonly property int selected: rendering ? (renderState ? Number(renderState.half) : -1)
+                : presets.findIndex(o => Math.abs(o.scale - scaleRow.currentScale) < scaleRow.scaleTolerance)
+            visible: root.isActive && (rendering || presets.length > 0)
+            enabled: !rendering || DisplayConfigState.y900CanRender
+            text: rendering ? (root.chinese ? I18n.tr("渲染分辨率") : I18n.tr("Rendering resolution"))
+                : (root.chinese ? I18n.tr("桌面分辨率（缩放）") : I18n.tr("Desktop resolution (scaling)"))
+            description: {
+                if (!rendering)
+                    return root.chinese ? I18n.tr("仅调整桌面缩放，渲染分辨率和内屏输出保持不变。") : I18n.tr("Changes desktop scaling only. Rendering and panel resolutions stay the same.");
+                if (!renderState || (renderState.fault && !renderState.half))
+                    return root.chinese ? I18n.tr("渲染状态异常，暂不能启用硬件放大。") : I18n.tr("Hardware scaling is unavailable after a rendering error.");
+                if (renderState.pending || DisplayConfigState.y900Busy)
+                    return root.chinese ? I18n.tr("正在确认内屏状态…") : I18n.tr("Checking the built-in display…");
+                if (DisplayConfigState.validatingConfig || DisplayConfigState.y900Preview || (!renderState.half && DisplayConfigState.hasPendingChanges))
+                    return root.chinese ? I18n.tr("请先完成其他显示设置的应用或取消操作。") : I18n.tr("Finish applying or cancel other display changes first.");
+                if (!enabled)
+                    return root.chinese ? I18n.tr("请仅启用内屏，关闭 HDR 和可变刷新率，选择 3840 × 2560、120 Hz 并应用。") : I18n.tr("Use only the built-in display. Turn off HDR and variable refresh, select 3840 × 2560 at 120 Hz and apply.");
+                return root.chinese ? I18n.tr("立即生效，仅限本次登录。节能模式由硬件放大至原生尺寸，实际省电效果因应用而异。") : I18n.tr("Takes effect immediately for this login only. Hardware upscales to native size. Power savings vary by app.");
+            }
+            options: rendering ? (root.chinese ? [I18n.tr("原生 3840 × 2560"), I18n.tr("节能 1920 × 1280")]
+                : [I18n.tr("Native 3840 × 2560"), I18n.tr("Power saving 1920 × 1280")]) : presets.map(o => o.width + " × " + o.height)
             currentValue: selected >= 0 ? options[selected] : I18n.tr("Custom")
             onValueChanged: value => {
                 const index = options.indexOf(value);
-                if (index >= 0 && index !== selected)
+                if (index < 0 || index === selected)
+                    return;
+                if (rendering)
+                    DisplayConfigState.setY900Render(index === 1);
+                else
                     DisplayConfigState.setPendingChange(root.outputName, "scale", presets[index].scale);
             }
         }

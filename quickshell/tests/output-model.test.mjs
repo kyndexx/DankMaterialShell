@@ -929,6 +929,109 @@ test("visible Y900 cards share one bus watch and drop late replies, stale signal
     assert.deepEqual(removed, ["late", "reconnected"]);
 });
 
+function renderReport(overrides = {}) {
+    return { name: "DSI-1", y900_render: { half: false, available: true, pending: false, fault: false, ...overrides } };
+}
+
+function renderTransaction(half = true) {
+    const tx = { live: true, commands: [], results: [], reads: 0 };
+    context.changeY900Render(half, {
+        current: () => tx.live,
+        timeout(done) { tx.timeout = done; },
+        read(deliver) { tx.reads++; tx.deliver = deliver; },
+        issue(args, reply) { tx.commands.push(plain(args)); tx.reply = reply; },
+        defer(retry) { tx.retry = retry; },
+        done(ok) { tx.results.push(ok); }
+    });
+    return tx;
+}
+
+test("Y900 rendering ignores legacy IPC and rejects malformed, busy or mismatched preflight", () => {
+    for (const report of [null, {name: "DSI-1"}, {...renderReport(), name: "DP-1"},
+        renderReport({available: false}), renderReport({pending: true}), renderReport({fault: true}),
+        ...["available", "pending", "fault", "half"].map(key => renderReport({[key]: 0}))]) {
+        const tx = renderTransaction();
+        tx.deliver(report);
+        assert.deepEqual(tx.results, [false]);
+        assert.equal(tx.commands.length, 0);
+    }
+    assert.equal(model.y900RenderState({name: "DSI-1"}), null);
+    const already = renderTransaction();
+    already.deliver(renderReport({half: true, available: false}));
+    assert.deepEqual(already.results, [true]);
+    assert.deepEqual(already.commands, []);
+});
+
+test("Y900 rendering sends one temporary command and waits for presented half size", () => {
+    const tx = renderTransaction();
+    tx.deliver(renderReport());
+    tx.reply(true);
+    for (const state of [{}, {half: true, pending: true}]) {
+        tx.deliver(renderReport(state));
+        assert.deepEqual(tx.results, []);
+        tx.retry();
+    }
+    tx.deliver(renderReport({half: true, available: false}));
+    tx.timeout();
+    assert.deepEqual(tx.commands, [["niri", "msg", "output", "DSI-1", "render-resolution", "1920x1280"]]);
+    assert.deepEqual(tx.results, [true]);
+});
+
+test("Y900 native restoration remains possible after losing eligibility or latching a fault", () => {
+    const tx = renderTransaction(false);
+    tx.deliver(renderReport({half: true, available: false, fault: true}));
+    tx.reply(true);
+    tx.deliver(renderReport({available: false, fault: true}));
+    assert.deepEqual(tx.commands, [["niri", "msg", "output", "DSI-1", "render-resolution", "3840x2560"]]);
+    assert.deepEqual(tx.results, [true]);
+});
+
+test("Y900 rendering rejects dropped capability, failed commands, faults and unresolved frames", () => {
+    for (const cause of ["failed", "legacy", "fault", "pending", "hotplug"]) {
+        const tx = renderTransaction();
+        tx.deliver(renderReport());
+        tx.reply(cause !== "failed");
+        if (cause === "legacy")
+            tx.deliver({name: "DSI-1"});
+        if (cause === "fault")
+            tx.deliver(renderReport({half: true, fault: true}));
+        if (cause === "hotplug") {
+            tx.live = false;
+            tx.deliver(renderReport({half: true}));
+        }
+        if (cause === "pending") {
+            for (let i = 0; i < 6; i++) {
+                if (i)
+                    tx.retry();
+                tx.deliver(renderReport({pending: true}));
+            }
+            assert.equal(tx.reads, 7);
+        }
+        assert.deepEqual(tx.results, [false], cause);
+        assert.equal(tx.commands.length, 1);
+    }
+});
+
+test("Y900 rendering ignores callbacks arriving after expiry at every stage", () => {
+    for (const stage of ["preflight", "command", "readback", "retry"]) {
+        const tx = renderTransaction();
+        if (stage !== "preflight")
+            tx.deliver(renderReport());
+        if (stage === "readback" || stage === "retry")
+            tx.reply(true);
+        if (stage === "retry")
+            tx.deliver(renderReport({pending: true}));
+        const reads = tx.reads;
+        tx.timeout();
+        tx.reply?.(true);
+        tx.retry?.();
+        tx.deliver(renderReport({half: stage !== "preflight"}));
+        assert.equal(tx.reads, reads);
+        assert.equal(tx.commands.length, stage === "preflight" ? 0 : 1);
+        assert.deepEqual(tx.results, [false]);
+    }
+});
+
 // Combine the model's acceptance rules with the service's own command
 // and KDL builders. No command is executed.
 function displayTransaction(enable) {
