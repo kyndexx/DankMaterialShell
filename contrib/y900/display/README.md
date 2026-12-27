@@ -84,7 +84,13 @@ The mode command is never retried. A fault, timeout or missing health bit
 blocks confirmation. Inspect the current layout after a failure, since some
 temporary commands may already have succeeded.
 
-**Revert** requests the previous settings on the same healthy topology.
+**Revert** and preview expiry first read back the preview, including the
+accepted policy, scanout and fault state. If this fails or the outputs or
+edits have changed, DMS skips the restore command. Otherwise it requests
+the original settings once and verifies the result using the same bounded
+readback. Failure at either stage leaves the saved configuration alone.
+Inspect the live layout after an error. A temporary mode may still be
+active. Do not force a full modeset to recover from a fault.
 **Confirm** checks the panel again before invoking the standard DMS writer.
 Edits, Discard or a changed connector set invalidate older callbacks.
 After writing, DMS requires a successful reload command, a successful niri
@@ -109,7 +115,10 @@ panel mode. Verify return to full rendering before enabling this selector.
 ## Check and stage
 
 From the checkout root, run the model tests, synthetic KDL round trips and
-Qt tests. The service tests combine command ordering, staged KDL and readback
+Qt tests. The model tests simulate a preview fault and a read timeout on
+each side of Revert, a stale preview and a delayed fixed scanout. Check for
+zero commands on failed preflight and one attempt after a healthy preview.
+The service tests combine command ordering, staged KDL and readback
 with synthetic transport errors. The Qt 6 tests simulate a pending frame
 followed by success, failure or timeout without a running compositor.
 

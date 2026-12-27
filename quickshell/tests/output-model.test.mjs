@@ -646,6 +646,63 @@ function runPanelRequest(request, reports, { preview = true, invalidate = false,
     return { results, commands, reads };
 }
 
+test("revert checks the live preview before restoring and waits for the original fixed scanout", () => {
+    const preview = { request: { enabled: true, manual: 90000 }, current: () => true };
+    const restore = { request: { enabled: false, manual: 90000 }, current: () => true };
+    const live = { ...y900, y900_dfps: { enabled: true, manual_millihz: 90000, fault: false } };
+    const fixed = { ...y900, current_mode: 2, y900_dfps: { ...live.y900_dfps, enabled: false } };
+    const fault = { ...live, y900_dfps: { ...live.y900_dfps, fault: true } };
+    for (const [reports, expected, writes] of [
+        [[live, fixed], true, 1],
+        [[live, live, fixed], true, 1],
+        [[fault], false, 0],
+        [[null], false, 0],
+        [["timeout"], false, 0],
+        [[fixed], false, 0],
+        [[live, fault], false, 1],
+        [[live, "timeout"], false, 1],
+        [[live, live], false, 1]
+    ]) {
+        let commands = 0, index = 0;
+        const results = [];
+        context.y900Revert(preview, restore, (tx, apply, done) => {
+            let expire;
+            context.verifyY900(tx.request, {
+                current: tx.current,
+                timeout: fn => { expire = fn; },
+                apply: apply ? ack => { commands++; ack(true); } : null,
+                read: receive => {
+                    const report = reports[Math.min(index++, reports.length - 1)];
+                    if (report === "timeout")
+                        expire();
+                    receive(report);
+                },
+                defer: fn => fn(),
+                done
+            });
+        }, ok => results.push(ok));
+        assert.equal(commands, writes);
+        assert.deepEqual(results, [expected]);
+    }
+});
+
+test("revert keeps the preview's edit and hotplug guards through the restore command", () => {
+    let valid = true;
+    const preview = { request: { enabled: false }, current: () => valid, protect: true };
+    const restore = { request: { enabled: true }, current: () => true, protect: false };
+    const results = [];
+    context.y900Revert(preview, restore, (tx, apply, done) => {
+        if (!apply)
+            return done(true);
+        assert.equal(tx.previousEnabled, false);
+        assert.equal(tx.protect, true);
+        valid = false;
+        done(tx.current());
+    }, ok => results.push(ok));
+    context.y900Revert(preview, restore, assert.fail, ok => results.push(ok));
+    assert.deepEqual(results, [false, false]);
+});
+
 test("only a healthy accepted rate and switch allow persistence, with fresh readback at confirmation", () => {
     const desired = { ...y900, current_mode: 2, vrr_enabled: true };
     const request = model.y900Request(desired, {});

@@ -1639,6 +1639,24 @@ function verifyY900(request, operations) {
         read();
 }
 
+// The user may leave the preview open while the panel faults or another
+// client changes the policy. Recheck it before sending any restore command.
+function y900Revert(preview, restore, verify, done) {
+    if (!restore || restore.request.invalid || !preview.current())
+        return done(false);
+    verify(preview, false, ok => {
+        if (!ok || !preview.current())
+            return done(false);
+        const current = () => preview.current() && restore.current();
+        const tx = Object.assign({}, restore, {
+            current,
+            protect: preview.protect || restore.protect,
+            previousEnabled: preview.request.enabled
+        });
+        verify(tx, true, done);
+    });
+}
+
 function y900DfpsState(board, compositor, head, niri) {
     const policy = niri?.y900_dfps;
     if (!policy || typeof policy.enabled !== "boolean" || !Number.isInteger(policy.manual_millihz)

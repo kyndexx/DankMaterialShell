@@ -1143,7 +1143,7 @@ Singleton {
                 y900Deadline.expire = expire;
                 y900Deadline.start();
             },
-            apply: apply ? done => applyNiriLiveOutputsConfig(tx.data, tx.settings, done, current, tx.protect) : null,
+            apply: apply ? done => applyNiriLiveOutputsConfig(tx.data, tx.settings, done, current, tx.protect, tx.previousEnabled) : null,
             read: receive => {
                 Proc.runCommand("y900-verify-output", ["niri", "msg", "-j", "outputs"], (text, code) => {
                     receive(code === 0 ? OutputModel.y900Snapshot(text, tx.connectors) : null);
@@ -1274,7 +1274,7 @@ Singleton {
         return "";
     }
 
-    function applyNiriLiveOutputsConfig(outputsData, niriSettings, callback, current, protectPanel) {
+    function applyNiriLiveOutputsConfig(outputsData, niriSettings, callback, current, protectPanel, previousEnabled) {
         const names = Object.keys(outputsData || {});
         let pending = 0;
         let failed = false;
@@ -1334,7 +1334,7 @@ Singleton {
                 }
             };
             if (current && liveName === "DSI-1") {
-                OutputModel.applyY900Commands(config, y900Dfps?.enabled, current,
+                OutputModel.applyY900Commands(config, previousEnabled ?? y900Dfps?.enabled, current,
                     (command, done) => NiriService.applyOutputConfig(liveName, command, done), completed, protectPanel || y900Multiple);
             } else {
                 NiriService.applyOutputConfig(liveName, config, completed);
@@ -1866,7 +1866,6 @@ Singleton {
         const mergedNiriSettings = buildMergedNiriSettings();
         const tx = y900Transaction(mergedOutputs, mergedNiriSettings);
         if (tx) {
-            tx.topology = tx.current;
             tx.current = OutputModel.y900EditGuard(tx.current, root, SettingsData);
             tx.profiles = buildCurrentOutputConfigs();
             tx.original = originalOutputs || outputs;
@@ -2080,16 +2079,15 @@ Singleton {
             if (validatingConfig)
                 return;
             y900Preview = null;
-            if (tx.current() && y900Dfps && !y900Dfps.fault) {
+            validatingConfig = true;
+            const restore = y900Transaction(tx.original, tx.originalSettings);
+            OutputModel.y900Revert(tx, restore, verifyY900Change, ok => {
+                validatingConfig = false;
+                if (!ok)
+                    return y900NotConfirmed(tx);
                 discardChanges();
-                applyNiriLiveOutputsConfig(tx.original, tx.originalSettings, ok => {
-                    if (!ok && tx.topology())
-                        NiriService.fetchOutputs();
-                }, tx.topology, tx.protect);
-            } else if (tx.current()) {
-                y900NotConfirmed(tx);
-            }
-            changesReverted();
+                changesReverted();
+            });
             return;
         }
         const hadFormatChange = originalDisplayNameMode !== "";
