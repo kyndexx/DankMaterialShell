@@ -70,6 +70,28 @@ Singleton {
         pendingOsdDevices = newPending;
     }
 
+    function brightnessDisplayValue(device) {
+        if (!SessionData.getBrightnessExponential(device.id))
+            return device.currentPercent;
+
+        const userSetValue = deviceBrightnessUserSet[device.id];
+        if (userSetValue !== undefined) {
+            // A full snapshot can arrive before a slider write reaches the panel.
+            if (isDeviceUserControlled(device.id) || !Number.isFinite(device.currentPercent))
+                return userSetValue;
+            const exponent = SessionData.getBrightnessExponent(device.id);
+            const expectedHardware = Math.round(Math.pow(userSetValue / 100.0, exponent) * 100.0);
+            if (Math.abs(device.currentPercent - expectedHardware) <= 2)
+                return userSetValue;
+
+            const newUserSet = Object.assign({}, deviceBrightnessUserSet);
+            delete newUserSet[device.id];
+            deviceBrightnessUserSet = newUserSet;
+            SessionData.clearBrightnessUserSetValue(device.id);
+        }
+        return linearToExponential(device.currentPercent, device.id);
+    }
+
     function updateSingleDevice(device) {
         if (device.class === "leds") {
             return;
@@ -105,28 +127,7 @@ Singleton {
             devices = newDevices;
         }
 
-        const isExponential = SessionData.getBrightnessExponential(device.id);
-        const userSetValue = deviceBrightnessUserSet[device.id];
-
-        let displayValue = device.currentPercent;
-        if (isExponential) {
-            if (userSetValue !== undefined) {
-                const exponent = SessionData.getBrightnessExponent(device.id);
-                const expectedHardware = Math.round(Math.pow(userSetValue / 100.0, exponent) * 100.0);
-                if (Math.abs(device.currentPercent - expectedHardware) > 2) {
-                    const newUserSet = Object.assign({}, deviceBrightnessUserSet);
-                    delete newUserSet[device.id];
-                    deviceBrightnessUserSet = newUserSet;
-                    SessionData.clearBrightnessUserSetValue(device.id);
-                    displayValue = linearToExponential(device.currentPercent, device.id);
-                } else {
-                    displayValue = userSetValue;
-                }
-            } else {
-                displayValue = linearToExponential(device.currentPercent, device.id);
-            }
-        }
-
+        const displayValue = brightnessDisplayValue(device);
         const oldValue = deviceBrightness[device.id];
         const newBrightness = Object.assign({}, deviceBrightness);
         newBrightness[device.id] = displayValue;
@@ -178,21 +179,9 @@ Singleton {
         const changedIds = [];
 
         for (const device of state.devices) {
-            const isExponential = SessionData.getBrightnessExponential(device.id);
-            const userSetValue = deviceBrightnessUserSet[device.id];
             const oldValue = deviceBrightness[device.id];
-
-            if (isExponential) {
-                if (userSetValue !== undefined) {
-                    newBrightness[device.id] = userSetValue;
-                } else {
-                    newBrightness[device.id] = linearToExponential(device.currentPercent, device.id);
-                }
-            } else {
-                newBrightness[device.id] = device.currentPercent;
-            }
-
-            const newValue = newBrightness[device.id];
+            const newValue = brightnessDisplayValue(device);
+            newBrightness[device.id] = newValue;
             if (oldValue !== undefined && oldValue !== newValue) {
                 changedIds.push(device.id);
             }
